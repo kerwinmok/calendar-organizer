@@ -54,6 +54,9 @@ public class LectureWorkspacePane extends BorderPane implements WorkspacePaneCon
         subBar.getStyleClass().add("workspace-subbar");
         subBar.setAlignment(Pos.CENTER_LEFT);
         subBar.setPadding(new Insets(6, 10, 6, 10));
+        subBar.setMinWidth(0);
+        renderPane.setMinWidth(0);
+        setMinSize(0, 0);
 
         setTop(subBar);
         setCenter(renderPane);
@@ -61,6 +64,7 @@ public class LectureWorkspacePane extends BorderPane implements WorkspacePaneCon
 
     private void configureCourseBox() {
         WorkspaceUiHelpers.configureCourseBox(courseBox, "Select course...", 210);
+        courseBox.setMinWidth(60);
         courseBox.setOnAction(e -> {
             if (updatingCourses) {
                 return;
@@ -101,6 +105,9 @@ public class LectureWorkspacePane extends BorderPane implements WorkspacePaneCon
             courseBox.setValue(target);
             if (target != null) {
                 loadCourse(target);
+            } else {
+                paneState.setTargetCourse(null);
+                renderPane.loadCourseContext(null, CourseSection.LECTURES, null, CourseSortOrder.NAME_ASC);
             }
         } finally {
             updatingCourses = false;

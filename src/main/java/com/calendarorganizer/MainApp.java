@@ -8,7 +8,6 @@ import com.calendarorganizer.storage.CalendarRepository;
 import com.calendarorganizer.storage.DatabaseManager;
 import com.calendarorganizer.ui.MainWindow;
 import javafx.application.Application;
-import javafx.application.Platform;
 import javafx.scene.Scene;
 import javafx.scene.image.Image;
 import javafx.stage.Stage;
@@ -34,6 +33,7 @@ public class MainApp extends Application {
         MainWindow root = new MainWindow(calendarService, courseManager, courseExporter);
         this.mainWindow = root;
         Scene scene = new Scene(root, 1240, 780);
+        scene.setFill(root.getResolvedBackgroundColor());
         URL cssUrl = MainApp.class.getResource("/styles.css");
         if (cssUrl != null) {
             scene.getStylesheets().add(cssUrl.toExternalForm());
@@ -43,14 +43,7 @@ public class MainApp extends Application {
         loadAppIcon(stage);
         stage.setScene(scene);
         stage.setOnCloseRequest(e -> root.shutdown());
-        stage.setOpacity(0.0);
-        stage.setOnShown(e -> {
-            root.applyNativeTitleBar();
-            Platform.runLater(() -> {
-                root.applyNativeTitleBar();
-                stage.setOpacity(1.0);
-            });
-        });
+        stage.setOnShown(e -> root.applyNativeTitleBar());
         stage.show();
     }
 

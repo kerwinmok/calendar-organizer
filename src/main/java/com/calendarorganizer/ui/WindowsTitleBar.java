@@ -40,17 +40,17 @@ public final class WindowsTitleBar {
 
     private static int captionColorFor(UiTheme resolvedTheme) {
         return switch (resolvedTheme) {
-            case MIDNIGHT -> rgbToColorRef(0x1e, 0x1e, 0x1e);
-            case PAPER -> rgbToColorRef(0xfa, 0xfa, 0xfa);
-            case CHARCOAL, SYSTEM -> rgbToColorRef(0x2d, 0x2d, 0x2d);
+            case MIDNIGHT -> rgbToColorRef(0x12, 0x12, 0x14);
+            case PAPER -> rgbToColorRef(0xF5, 0xF5, 0xF7);
+            case CHARCOAL, SYSTEM -> rgbToColorRef(0x25, 0x25, 0x28);
         };
     }
 
     private static int textColorFor(UiTheme resolvedTheme) {
         if (resolvedTheme == UiTheme.PAPER) {
-            return rgbToColorRef(0x16, 0x16, 0x16);
+            return rgbToColorRef(0x1D, 0x1D, 0x1F);
         }
-        return rgbToColorRef(0xe2, 0xe2, 0xe2);
+        return rgbToColorRef(0xF5, 0xF5, 0xF7);
     }
 
     private static UiTheme resolveIfNeeded(UiTheme theme) {
@@ -110,8 +110,15 @@ public final class WindowsTitleBar {
             if (previousShown != null) {
                 previousShown.handle(ev);
             }
-            applyToAllProcessWindows(resolved);
-            Platform.runLater(() -> applyToAllProcessWindows(resolved));
+            String title = dialog.getTitle();
+            if (title != null && !title.isBlank()) {
+                applyToWindowTitle(title, resolved);
+                Platform.runLater(() -> {
+                    if (dialog.isShowing()) {
+                        applyToWindowTitle(title, resolved);
+                    }
+                });
+            }
         });
     }
 

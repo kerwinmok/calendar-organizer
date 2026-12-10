@@ -1,5 +1,6 @@
 package com.calendarorganizer.ui;
 
+import javafx.scene.Parent;
 import javafx.scene.control.DialogPane;
 
 import java.net.URL;
@@ -59,17 +60,37 @@ public enum UiTheme {
     }
 
     public void applyToDialog(DialogPane pane, boolean systemDark) {
+        if (pane == null) {
+            return;
+        }
+        UiTheme resolved = resolve(systemDark);
+        applyToRoot(pane, resolved);
+        if (pane.getScene() != null && pane.getScene().getRoot() != null && pane.getScene().getRoot() != pane) {
+            applyToRoot(pane.getScene().getRoot(), resolved);
+        }
+    }
+
+    public void applyToRoot(Parent root, boolean systemDark) {
+        applyToRoot(root, resolve(systemDark));
+    }
+
+    public static void applyToRoot(Parent root, UiTheme resolvedTheme) {
+        if (root == null) {
+            return;
+        }
         URL cssUrl = UiTheme.class.getResource("/styles.css");
         if (cssUrl != null) {
             String urlStr = cssUrl.toExternalForm();
-            if (!pane.getStylesheets().contains(urlStr)) {
-                pane.getStylesheets().add(urlStr);
+            if (!root.getStylesheets().contains(urlStr)) {
+                root.getStylesheets().add(urlStr);
             }
         }
         for (UiTheme candidate : values()) {
-            pane.getStyleClass().remove(candidate.getStyleClass());
+            root.getStyleClass().remove(candidate.getStyleClass());
         }
-        pane.getStyleClass().add(resolve(systemDark).getStyleClass());
+        if (resolvedTheme != null) {
+            root.getStyleClass().add(resolvedTheme.getStyleClass());
+        }
     }
 
     public static UiTheme fromId(String rawId) {

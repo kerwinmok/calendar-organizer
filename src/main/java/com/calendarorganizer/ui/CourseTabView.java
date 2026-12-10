@@ -10,6 +10,8 @@ import com.calendarorganizer.course.CourseSortOrder;
 import com.calendarorganizer.course.PdfRenderService;
 import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.CalendarService;
+import javafx.animation.FadeTransition;
+import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.concurrent.Task;
@@ -23,6 +25,7 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
+import javafx.scene.control.OverrunStyle;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextArea;
@@ -38,6 +41,7 @@ import javafx.scene.input.KeyEvent;
 import javafx.scene.input.ScrollEvent;
 import javafx.scene.input.TransferMode;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -52,15 +56,24 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 public class CourseTabView extends BorderPane {
+
+    public static final int MAX_PREVIEW_PAGES = 3;
 
     private static final String RENDER_PAUSED_NOTICE =
             "Viewing in the Render pane on the right.\n\n"
@@ -73,6 +86,7 @@ public class CourseTabView extends BorderPane {
     private final AtomicLong itemsRequestSeq = new AtomicLong(0L);
     private final AtomicLong previewRequestSeq = new AtomicLong(0L);
     private final Map<PdfPageCell, Boolean> activePdfCells = new WeakHashMap<>();
+    private final Set<CompletableFuture<Void>> pendingSaveFutures = ConcurrentHashMap.newKeySet();
 
     private final SplitPane splitPane;
     private final VBox coursesRail;
@@ -84,7 +98,7 @@ public class CourseTabView extends BorderPane {
     private final Label pathHeader = new Label("No file selected");
     private final Label dirtyIndicator = new Label("");
     private final TextArea editor = new TextArea();
-    private final HBox previewNavBar = new HBox(8);
+    private final FlowPane previewNavBar = new FlowPane(6, 4);
     private final Button prevPageButton = new Button("< Prev");
     private final Button nextPageButton = new Button("Next >");
     private final Label pageIndicatorLabel = new Label("");
@@ -92,6 +106,9 @@ public class CourseTabView extends BorderPane {
     private final Label zoomReadoutLabel = new Label("Fit");
     private final Button zoomInButton = new Button("+");
     private final Button zoomFitButton = new Button("Fit");
+    private final Label previewLimitLabel = new Label("");
+    private final Button previewRenderAllButton = new Button("Render All");
+    private final HBox previewLimitBanner = new HBox(8);
     private final TextArea previewTextArea = new TextArea();
     private final ImageView pptxThumbView = new ImageView();
     private final VBox previewBox = new VBox(8);
@@ -113,22 +130,41 @@ public class CourseTabView extends BorderPane {
     private CourseSection selectedSection = CourseSection.LECTURES;
     private CourseSortOrder activeSortOrder = CourseSortOrder.NAME_ASC;
     private CourseItem selectedItem;
+    private static final int MAX_PPTX_SLIDE_CACHE_ENTRIES = 12;
+
     private CourseFilePreviewer.PreviewKind activePreviewKind = CourseFilePreviewer.PreviewKind.UNSUPPORTED;
-    private List<String> activePptxSlides = List.of();
+    private Path activePptxPath;
+    private final Map<Integer, String> activePptxSlideCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, String> eldest) {
+                    return size() > MAX_PPTX_SLIDE_CACHE_ENTRIES;
+                }
+            }
+    );
+    private final PauseTransition slowLoadHint = new PauseTransition(Duration.millis(120));
+    private final FadeTransition railRevealFade = new FadeTransition(Duration.millis(130));
+    private PauseTransition pdfResizeDebounce;
     private int activePageIndex;
     private int activeTotalPages;
+    private int activeFullPageCount;
     private boolean pdfZoomFit = true;
     private double pdfZoomFactor = 1.0;
     private boolean dirty;
     private boolean loadingEditor;
+    private boolean suppressItemSelectionReload;
+    private boolean suppressCourseSelectionReload;
     private boolean railVisible = true;
     private boolean renderOpen;
+    private volatile boolean disposed;
     private UiTheme activeTheme = UiTheme.CHARCOAL;
     private String lastStatus = "Ready.";
     private Consumer<String> onStatusChanged;
     private Runnable onStateChanged;
     private Consumer<CourseSortOrder> onSortOrderChanged;
     private Runnable onRenderRequested;
+    private Consumer<Boolean> onRailVisibilityChanged;
+    private Consumer<Course> onActiveCourseDeleted;
 
     public CourseTabView(CourseManager courseManager, CourseExporter courseExporter) {
         this(courseManager, courseExporter, new CourseFilePreviewer());
@@ -162,6 +198,9 @@ public class CourseTabView extends BorderPane {
 
         VBox.setVgrow(courseListView, Priority.ALWAYS);
         courseListView.getSelectionModel().selectedItemProperty().addListener((obs, oldVal, newVal) -> {
+            if (suppressCourseSelectionReload) {
+                return;
+            }
             flushPendingEdits();
             if (newVal != null) {
                 selectedCourse = newVal;
@@ -198,12 +237,15 @@ public class CourseTabView extends BorderPane {
         VBox pane = new VBox(8, heading, courseListView, newCourseBtn, deleteCourseButton);
         pane.getStyleClass().add("lc-left-rail");
         pane.setPadding(new Insets(10));
-        pane.setMinWidth(180);
+        pane.setMinWidth(150);
         return pane;
     }
 
     private VBox buildSectionFilesPane() {
         courseHeading.getStyleClass().add("section-heading");
+        courseHeading.setMinWidth(0);
+        courseHeading.setTextOverrun(OverrunStyle.ELLIPSIS);
+        renderCourseButton.setId("renderBtn");
         renderCourseButton.getStyleClass().add("lc-btn-primary");
         renderCourseButton.setMinWidth(Region.USE_PREF_SIZE);
         renderCourseButton.setDisable(true);
@@ -232,6 +274,7 @@ public class CourseTabView extends BorderPane {
 
         sortBox.getItems().setAll(CourseSortOrder.values());
         sortBox.setValue(activeSortOrder);
+        sortBox.setMinWidth(75);
         sortBox.setMaxWidth(Double.MAX_VALUE);
         HBox.setHgrow(sortBox, Priority.ALWAYS);
         sortBox.setOnAction(e -> {
@@ -246,11 +289,15 @@ public class CourseTabView extends BorderPane {
         });
         Label sortLabel = new Label("Sort");
         sortLabel.getStyleClass().add("dim-label");
+        sortLabel.setMinWidth(Region.USE_PREF_SIZE);
         HBox sortRow = new HBox(8, sortLabel, sortBox);
         sortRow.setAlignment(Pos.CENTER_LEFT);
 
         VBox.setVgrow(itemListView, Priority.ALWAYS);
         itemListView.getSelectionModel().selectedItemProperty().addListener((obs, oldItem, newItem) -> {
+            if (suppressItemSelectionReload) {
+                return;
+            }
             if (newItem != null) {
                 loadItemIntoEditor(newItem);
             } else {
@@ -265,19 +312,25 @@ public class CourseTabView extends BorderPane {
 
         Label dropHint = new Label("Drag & drop PDF, PPTX, or MD files here");
         dropHint.getStyleClass().add("dim-label");
+        dropHint.setMinWidth(0);
+        dropHint.setWrapText(true);
 
         newItemButton.setDisable(true);
+        newItemButton.setMinWidth(Region.USE_PREF_SIZE);
         newItemButton.setOnAction(e -> handleCreateItem());
         importFileButton.setDisable(true);
+        importFileButton.setMinWidth(Region.USE_PREF_SIZE);
         importFileButton.setOnAction(e -> handleImportFilesDialog());
         deleteItemButton.setDisable(true);
+        deleteItemButton.setMinWidth(Region.USE_PREF_SIZE);
         deleteItemButton.setOnAction(e -> handleDeleteItem());
 
-        HBox buttons = new HBox(6, newItemButton, importFileButton, deleteItemButton);
+        FlowPane buttons = new FlowPane(4, 4, newItemButton, importFileButton, deleteItemButton);
+        buttons.setAlignment(Pos.CENTER_LEFT);
         VBox pane = new VBox(8, headingRow, segmentGroup, sortRow, itemListView, dropHint, buttons);
         pane.getStyleClass().add("lc-inset-pane");
         pane.setPadding(new Insets(10));
-        pane.setMinWidth(235);
+        pane.setMinWidth(185);
         installFileDragAndDrop(pane);
         return pane;
     }
@@ -304,8 +357,10 @@ public class CourseTabView extends BorderPane {
 
     private VBox buildEditorPane() {
         pathHeader.getStyleClass().add("dim-label");
-        pathHeader.setMinWidth(0);
+        pathHeader.setMinWidth(24);
+        pathHeader.setTextOverrun(OverrunStyle.ELLIPSIS);
         dirtyIndicator.getStyleClass().add("caution-label");
+        dirtyIndicator.setMinWidth(Region.USE_PREF_SIZE);
 
         openFileButton.setMinWidth(Region.USE_PREF_SIZE);
         openFileButton.setDisable(true);
@@ -317,25 +372,54 @@ public class CourseTabView extends BorderPane {
         saveButton.setDisable(true);
         saveButton.setOnAction(e -> handleSaveItem());
 
-        HBox topBar = new HBox(8, pathHeader, dirtyIndicator, openFileButton, openFolderButton, saveButton);
-        topBar.setAlignment(Pos.CENTER_LEFT);
+        HBox pathRow = new HBox(6, pathHeader, dirtyIndicator);
+        pathRow.setAlignment(Pos.CENTER_LEFT);
         HBox.setHgrow(pathHeader, Priority.ALWAYS);
 
+        FlowPane actionsFlow = new FlowPane(6, 4, openFileButton, openFolderButton, saveButton);
+        actionsFlow.setAlignment(Pos.CENTER_LEFT);
+
+        VBox topBar = new VBox(5, pathRow, actionsFlow);
+
         pageIndicatorLabel.getStyleClass().add("dim-label");
+        pageIndicatorLabel.setMinWidth(Region.USE_PREF_SIZE);
+        prevPageButton.setMinWidth(Region.USE_PREF_SIZE);
         prevPageButton.setOnAction(e -> stepPreviewPage(-1));
+        nextPageButton.setMinWidth(Region.USE_PREF_SIZE);
         nextPageButton.setOnAction(e -> stepPreviewPage(1));
+        zoomOutButton.setMinWidth(Region.USE_PREF_SIZE);
         zoomOutButton.setOnAction(e -> adjustPdfZoom(-0.15));
+        zoomInButton.setMinWidth(Region.USE_PREF_SIZE);
         zoomInButton.setOnAction(e -> adjustPdfZoom(0.15));
+        zoomFitButton.setMinWidth(Region.USE_PREF_SIZE);
         zoomFitButton.setOnAction(e -> resetPdfZoomToFit());
         zoomReadoutLabel.getStyleClass().add("dim-label");
-        Region navSpacer = new Region();
-        HBox.setHgrow(navSpacer, Priority.ALWAYS);
+        zoomReadoutLabel.setMinWidth(Region.USE_PREF_SIZE);
         previewNavBar.setAlignment(Pos.CENTER_LEFT);
         previewNavBar.getChildren().setAll(
                 prevPageButton, nextPageButton, pageIndicatorLabel,
-                navSpacer, zoomOutButton, zoomReadoutLabel, zoomInButton, zoomFitButton
+                zoomOutButton, zoomReadoutLabel, zoomInButton, zoomFitButton
         );
         hidePreviewNavBar();
+
+        previewLimitLabel.getStyleClass().add("dim-label");
+        previewLimitLabel.setMinWidth(0);
+        previewLimitLabel.setWrapText(true);
+        HBox.setHgrow(previewLimitLabel, Priority.ALWAYS);
+        previewRenderAllButton.setId("previewRenderAllBtn");
+        previewRenderAllButton.getStyleClass().add("lc-btn-primary");
+        previewRenderAllButton.setMinWidth(Region.USE_PREF_SIZE);
+        previewRenderAllButton.setOnAction(e -> {
+            if (onRenderRequested != null) {
+                onRenderRequested.run();
+            }
+        });
+        previewLimitBanner.setId("previewLimitBanner");
+        previewLimitBanner.getStyleClass().add("lc-subbar");
+        previewLimitBanner.setAlignment(Pos.CENTER_LEFT);
+        previewLimitBanner.setPadding(new Insets(6, 10, 6, 10));
+        previewLimitBanner.getChildren().setAll(previewLimitLabel, previewRenderAllButton);
+        hidePreviewLimitBanner();
 
         editor.getStyleClass().add("markdown-editor");
         editor.setWrapText(true);
@@ -383,19 +467,16 @@ public class CourseTabView extends BorderPane {
         StackPane contentHost = new StackPane(editor, previewBox, imageScrollPane, pdfPagesListView);
         VBox.setVgrow(contentHost, Priority.ALWAYS);
 
-        VBox pane = new VBox(8, topBar, previewNavBar, contentHost);
+        VBox pane = new VBox(8, topBar, previewNavBar, previewLimitBanner, contentHost);
         pane.getStyleClass().add("lc-canvas-pane");
         pane.setPadding(new Insets(10));
+        pane.setMinWidth(180);
         return pane;
     }
 
     private void configurePdfPagesListView() {
         pdfPagesListView.getStyleClass().add("pdf-pages-list");
-        pdfPagesListView.setCellFactory(list -> {
-            PdfPageCell cell = new PdfPageCell();
-            activePdfCells.put(cell, Boolean.TRUE);
-            return cell;
-        });
+        pdfPagesListView.setCellFactory(list -> new PdfPageCell());
         pdfPagesListView.addEventFilter(ScrollEvent.SCROLL, ev -> {
             if (ev.isControlDown() && ev.getDeltaY() != 0.0 && activePreviewKind == CourseFilePreviewer.PreviewKind.PDF) {
                 double delta = -0.15;
@@ -407,8 +488,8 @@ public class CourseTabView extends BorderPane {
             }
         });
         final double[] lastMeasuredWidth = new double[]{-1.0};
-        PauseTransition resizeDebounce = new PauseTransition(Duration.millis(180));
-        resizeDebounce.setOnFinished(e -> {
+        pdfResizeDebounce = new PauseTransition(Duration.millis(180));
+        pdfResizeDebounce.setOnFinished(e -> {
             double currentW = pdfPagesListView.getWidth();
             if (pdfZoomFit
                     && pdfPagesListView.isVisible()
@@ -424,41 +505,11 @@ public class CourseTabView extends BorderPane {
                     && pdfPagesListView.isVisible()
                     && !pdfPagesListView.getItems().isEmpty()
                     && (lastMeasuredWidth[0] < 0.0 || Math.abs(next - lastMeasuredWidth[0]) >= 8.0)) {
-                resizeDebounce.playFromStart();
+                pdfResizeDebounce.playFromStart();
             }
         });
         pdfPagesListView.setVisible(false);
         pdfPagesListView.setManaged(false);
-    }
-
-    private void scheduleNextPdfSlotPrefetch(int currentIndex, PdfPageSlot currentSlot, int renderWidth) {
-        if (currentIndex < 0 || previewRequestSeq.get() != currentSlot.requestId) {
-            return;
-        }
-        List<PdfPageSlot> slots = pdfPagesListView.getItems();
-        int nextIndex = currentIndex + 1;
-        if (nextIndex >= slots.size()) {
-            return;
-        }
-        PdfPageSlot nextSlot = slots.get(nextIndex);
-        if (nextSlot == null || nextSlot.requestId != currentSlot.requestId) {
-            return;
-        }
-        if (previewer.getCachedPdfPageFxImage(nextSlot.pdfPath, nextSlot.lastModifiedMillis, nextSlot.pageIndex, renderWidth) != null) {
-            return;
-        }
-        AppExecutors.submitRenderPrefetch(() -> {
-            if (previewRequestSeq.get() != nextSlot.requestId) {
-                return;
-            }
-            if (previewer.getCachedPdfPageFxImage(nextSlot.pdfPath, nextSlot.lastModifiedMillis, nextSlot.pageIndex, renderWidth) != null) {
-                return;
-            }
-            try {
-                previewer.renderPdfPageFxImage(nextSlot.pdfPath, nextSlot.pageIndex, renderWidth);
-            } catch (Throwable ignored) {
-            }
-        });
     }
 
     private final class PdfPageCell extends ListCell<PdfPageSlot> {
@@ -509,21 +560,31 @@ public class CourseTabView extends BorderPane {
             boundRenderWidth = 0;
             boundWidthBucket = 0;
             pageImage.setImage(null);
+            pageLabel.setText(null);
+            loadingHint.setText(null);
+            loadingHint.setVisible(false);
+            loadingHint.setManaged(false);
+            setGraphic(null);
         }
 
         @Override
         protected void updateItem(PdfPageSlot slot, boolean empty) {
             super.updateItem(slot, empty);
             if (empty || slot == null) {
+                activePdfCells.remove(this);
                 cellTicket.incrementAndGet();
                 cellVisible = false;
                 boundSlot = null;
                 boundRenderWidth = 0;
                 boundWidthBucket = 0;
                 pageImage.setImage(null);
+                loadingHint.setText(null);
+                loadingHint.setVisible(false);
+                loadingHint.setManaged(false);
                 setGraphic(null);
                 return;
             }
+            activePdfCells.put(this, Boolean.TRUE);
 
             double targetWidth = computePdfSlotTargetWidth();
             double targetHeight = Math.max(120.0, targetWidth * slot.aspectRatio);
@@ -556,8 +617,8 @@ public class CourseTabView extends BorderPane {
             );
             if (cached != null) {
                 loadingHint.setVisible(false);
+                loadingHint.setManaged(false);
                 pageImage.setImage(cached);
-                scheduleNextPdfSlotPrefetch(getIndex(), slot, boundRenderWidth);
             } else {
                 WritableImage fallback = previewer.getClosestCachedPdfPageFxImage(
                         slot.pdfPath,
@@ -567,10 +628,12 @@ public class CourseTabView extends BorderPane {
                 );
                 if (fallback != null) {
                     loadingHint.setVisible(false);
+                    loadingHint.setManaged(false);
                     pageImage.setImage(fallback);
                 } else {
                     pageImage.setImage(null);
                     loadingHint.setText("Loading page " + (slot.pageIndex + 1) + "...");
+                    loadingHint.setManaged(true);
                     loadingHint.setVisible(true);
                 }
                 if (cellVisible) {
@@ -591,7 +654,7 @@ public class CourseTabView extends BorderPane {
         private void startVisibleRenderIfNeeded() {
             PdfPageSlot slot = boundSlot;
             int renderWidth = boundRenderWidth;
-            if (slot == null || renderWidth <= 0 || previewRequestSeq.get() != slot.requestId) {
+            if (disposed || slot == null || renderWidth <= 0 || previewRequestSeq.get() != slot.requestId) {
                 return;
             }
             WritableImage cached = previewer.getCachedPdfPageFxImage(
@@ -602,10 +665,10 @@ public class CourseTabView extends BorderPane {
             );
             if (cached != null) {
                 loadingHint.setVisible(false);
+                loadingHint.setManaged(false);
                 if (pageImage.getImage() != cached) {
                     pageImage.setImage(cached);
                 }
-                scheduleNextPdfSlotPrefetch(getIndex(), slot, renderWidth);
                 return;
             }
             if (pageImage.getImage() == null) {
@@ -617,39 +680,82 @@ public class CourseTabView extends BorderPane {
                 );
                 if (fallback != null) {
                     loadingHint.setVisible(false);
+                    loadingHint.setManaged(false);
                     pageImage.setImage(fallback);
                 }
             }
             long ticket = cellTicket.incrementAndGet();
-            AppExecutors.renderExecutor().execute(() -> {
-                if (previewRequestSeq.get() != slot.requestId || cellTicket.get() != ticket || !cellVisible) {
-                    return;
-                }
-                try {
-                    WritableImage rendered = previewer.renderPdfPageFxImage(slot.pdfPath, slot.pageIndex, renderWidth);
-                    Platform.runLater(() -> {
-                        if (cellTicket.get() == ticket
-                                && previewRequestSeq.get() == slot.requestId
-                                && !isEmpty()
-                                && isVisible()
-                                && getItem() == slot) {
-                            loadingHint.setVisible(false);
-                            pageImage.setImage(rendered);
-                            scheduleNextPdfSlotPrefetch(getIndex(), slot, renderWidth);
-                        }
-                    });
-                } catch (Throwable ex) {
-                    Platform.runLater(() -> {
-                        if (cellTicket.get() == ticket
-                                && previewRequestSeq.get() == slot.requestId
-                                && !isEmpty()
-                                && getItem() == slot) {
-                            loadingHint.setText("Failed to render page " + (slot.pageIndex + 1));
-                            loadingHint.setVisible(true);
-                        }
-                    });
-                }
-            });
+            long expectedGen = previewer.getPdfRenderService().getRenderGeneration();
+            try {
+                AppExecutors.renderExecutor().execute(() -> {
+                    if (disposed
+                            || previewRequestSeq.get() != slot.requestId
+                            || cellTicket.get() != ticket
+                            || !cellVisible
+                            || previewer.getPdfRenderService().getRenderGeneration() != expectedGen) {
+                        Platform.runLater(() -> {
+                            if (!disposed
+                                    && cellTicket.get() == ticket
+                                    && previewRequestSeq.get() == slot.requestId
+                                    && !isEmpty()
+                                    && getItem() == slot) {
+                                loadingHint.setText(null);
+                                loadingHint.setVisible(false);
+                                loadingHint.setManaged(false);
+                            }
+                        });
+                        return;
+                    }
+                    try {
+                        WritableImage rendered = previewer.renderPdfPageFxImage(
+                                slot.pdfPath,
+                                slot.pageIndex,
+                                renderWidth,
+                                expectedGen,
+                                () -> disposed
+                                        || previewRequestSeq.get() != slot.requestId
+                                        || cellTicket.get() != ticket
+                                        || !cellVisible
+                        );
+                        Platform.runLater(() -> {
+                            if (disposed) {
+                                return;
+                            }
+                            if (cellTicket.get() == ticket
+                                    && previewRequestSeq.get() == slot.requestId
+                                    && !isEmpty()
+                                    && isVisible()
+                                    && getItem() == slot) {
+                                if (rendered == null) {
+                                    loadingHint.setText(null);
+                                    loadingHint.setVisible(false);
+                                    loadingHint.setManaged(false);
+                                    return;
+                                }
+                                loadingHint.setVisible(false);
+                                loadingHint.setManaged(false);
+                                pageImage.setImage(rendered);
+                            }
+                        });
+                    } catch (Throwable ex) {
+                        Platform.runLater(() -> {
+                            if (!disposed
+                                    && cellTicket.get() == ticket
+                                    && previewRequestSeq.get() == slot.requestId
+                                    && !isEmpty()
+                                    && getItem() == slot) {
+                                loadingHint.setText("Failed to render page " + (slot.pageIndex + 1));
+                                loadingHint.setManaged(true);
+                                loadingHint.setVisible(true);
+                            }
+                        });
+                    }
+                });
+            } catch (Throwable rejected) {
+                loadingHint.setText(null);
+                loadingHint.setVisible(false);
+                loadingHint.setManaged(false);
+            }
         }
     }
 
@@ -664,15 +770,43 @@ public class CourseTabView extends BorderPane {
     }
 
     public void flushPendingEdits() {
+        flushPendingEditsAsync();
+    }
+
+    public CompletableFuture<Void> flushPendingEditsAsync() {
         if (dirty && selectedItem != null && selectedItem.isMarkdown()) {
-            try {
-                courseManager.saveItem(selectedItem, editor.getText());
-                setDirty(false);
-                publishStatus("Saved " + selectedItem.getRelativeDisplayPath());
-            } catch (IOException ex) {
-                publishStatus("Save failed: " + ex.getMessage());
-            }
+            CourseItem target = selectedItem;
+            String content = editor.getText();
+            setDirty(false);
+            CompletableFuture<Void> writeFuture = courseManager.saveItemAsync(target, content);
+            trackPendingSave(writeFuture);
+            writeFuture.whenComplete((v, err) -> Platform.runLater(() -> {
+                if (disposed) {
+                    return;
+                }
+                if (err != null) {
+                    Throwable cause = unwrapCompletionError(err);
+                    if (target.equals(selectedItem)) {
+                        setDirty(true);
+                    }
+                    publishStatus("Save failed: " + cause.getMessage());
+                } else {
+                    publishStatus("Saved " + target.getRelativeDisplayPath());
+                }
+            }));
         }
+        if (pendingSaveFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.allOf(pendingSaveFutures.toArray(new CompletableFuture[0]));
+    }
+
+    private void trackPendingSave(CompletableFuture<Void> future) {
+        if (future == null) {
+            return;
+        }
+        pendingSaveFutures.add(future);
+        future.whenComplete((v, err) -> pendingSaveFutures.remove(future));
     }
 
     private void updateSectionButtons() {
@@ -706,15 +840,20 @@ public class CourseTabView extends BorderPane {
         this.onRenderRequested = listener;
     }
 
+    public void setOnRailVisibilityChanged(Consumer<Boolean> listener) {
+        this.onRailVisibilityChanged = listener;
+    }
+
+    public void setOnActiveCourseDeleted(Consumer<Course> listener) {
+        this.onActiveCourseDeleted = listener;
+    }
+
     public void setRenderOpenState(boolean open) {
         boolean changed = this.renderOpen != open;
         this.renderOpen = open;
-        if (open) {
-            renderCourseButton.setText("Close Render");
-        } else {
-            renderCourseButton.setText("Render");
-        }
-        renderCourseButton.setDisable(!open && selectedCourse == null);
+        renderCourseButton.setText("Render");
+        setButtonVisible(renderCourseButton, !open);
+        renderCourseButton.setDisable(open || selectedCourse == null);
         if (!changed) {
             return;
         }
@@ -733,7 +872,7 @@ public class CourseTabView extends BorderPane {
                     && !selectedItem.isMarkdown()
                     && activePreviewKind == CourseFilePreviewer.PreviewKind.PDF) {
                 long requestId = previewRequestSeq.incrementAndGet();
-                showTextPreviewMode("Loading PDF pages...");
+                startSlowLoadHint(requestId, "Loading PDF pages...");
                 requestPdfLazyPreview(selectedItem, requestId);
             }
         }
@@ -748,17 +887,52 @@ public class CourseTabView extends BorderPane {
         refreshItems();
     }
 
-    public void toggleRail() {
-        railVisible = !railVisible;
-        if (railVisible) {
+    public boolean isRailVisible() {
+        return railVisible;
+    }
+
+    public void setRailVisible(boolean visible) {
+        if (this.railVisible == visible) {
+            return;
+        }
+        this.railVisible = visible;
+        railRevealFade.stop();
+        coursesRail.setOpacity(1.0);
+        if (visible) {
             if (!splitPane.getItems().contains(coursesRail)) {
                 splitPane.getItems().add(0, coursesRail);
-                splitPane.setDividerPositions(0.22, 0.45);
             }
+            splitPane.setDividerPositions(0.22, 0.45);
+            if (!disposed) {
+                coursesRail.setOpacity(0.0);
+                railRevealFade.setNode(coursesRail);
+                railRevealFade.setFromValue(0.0);
+                railRevealFade.setToValue(1.0);
+                railRevealFade.setInterpolator(Interpolator.EASE_OUT);
+                railRevealFade.setOnFinished(e -> coursesRail.setOpacity(1.0));
+                railRevealFade.playFromStart();
+            }
+            Platform.runLater(() -> {
+                if (railVisible && splitPane.getDividers().size() == 2) {
+                    splitPane.setDividerPositions(0.22, 0.45);
+                }
+            });
         } else {
             splitPane.getItems().remove(coursesRail);
-            splitPane.setDividerPositions(0.32);
+            splitPane.setDividerPositions(0.42);
+            Platform.runLater(() -> {
+                if (!railVisible && splitPane.getDividers().size() == 1) {
+                    splitPane.setDividerPositions(0.42);
+                }
+            });
         }
+        if (onRailVisibilityChanged != null) {
+            onRailVisibilityChanged.accept(visible);
+        }
+    }
+
+    public void toggleRail() {
+        setRailVisible(!railVisible);
     }
 
     public void setFilterText(String query) {
@@ -820,12 +994,18 @@ public class CourseTabView extends BorderPane {
     }
 
     private void refreshCourses(Course preferredSelection) {
+        if (disposed) {
+            return;
+        }
         long seq = coursesRequestSeq.incrementAndGet();
         AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || coursesRequestSeq.get() != seq) {
+                return;
+            }
             try {
                 List<Course> loaded = courseManager.listCourses();
                 Platform.runLater(() -> {
-                    if (coursesRequestSeq.get() != seq) {
+                    if (disposed || coursesRequestSeq.get() != seq) {
                         return;
                     }
                     allCourses = loaded;
@@ -833,7 +1013,7 @@ public class CourseTabView extends BorderPane {
                 });
             } catch (IOException ex) {
                 Platform.runLater(() -> {
-                    if (coursesRequestSeq.get() == seq) {
+                    if (!disposed && coursesRequestSeq.get() == seq) {
                         publishStatus("Failed to load courses: " + ex.getMessage());
                     }
                 });
@@ -870,6 +1050,9 @@ public class CourseTabView extends BorderPane {
     }
 
     private void refreshItems(CourseItem preferredSelection) {
+        if (disposed) {
+            return;
+        }
         if (selectedCourse == null) {
             itemsRequestSeq.incrementAndGet();
             itemListView.getItems().clear();
@@ -881,10 +1064,14 @@ public class CourseTabView extends BorderPane {
         CourseSortOrder targetOrder = activeSortOrder;
         long seq = itemsRequestSeq.incrementAndGet();
         AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || itemsRequestSeq.get() != seq) {
+                return;
+            }
             try {
                 List<CourseItem> items = courseManager.listItems(targetCourse, targetSection, targetOrder);
                 Platform.runLater(() -> {
-                    if (itemsRequestSeq.get() != seq
+                    if (disposed
+                            || itemsRequestSeq.get() != seq
                             || !targetCourse.equals(selectedCourse)
                             || targetSection != selectedSection) {
                         return;
@@ -901,7 +1088,7 @@ public class CourseTabView extends BorderPane {
                 });
             } catch (IOException ex) {
                 Platform.runLater(() -> {
-                    if (itemsRequestSeq.get() == seq) {
+                    if (!disposed && itemsRequestSeq.get() == seq) {
                         publishStatus("Failed to list course files: " + ex.getMessage());
                     }
                 });
@@ -921,50 +1108,79 @@ public class CourseTabView extends BorderPane {
         if (entered.isEmpty()) {
             return;
         }
-        try {
-            Course created = courseManager.createCourse(entered.get());
-            refreshCourses(created);
-            publishStatus("Created course: " + created.getDisplayName());
-        } catch (IllegalArgumentException | IOException ex) {
-            publishStatus("Could not create course: " + ex.getMessage());
-        }
+        String rawName = entered.get();
+        courseManager.createCourseAsync(rawName).whenComplete((created, err) -> Platform.runLater(() -> {
+            if (disposed) {
+                return;
+            }
+            if (err != null) {
+                publishStatus("Could not create course: " + unwrapCompletionError(err).getMessage());
+            } else if (created != null) {
+                refreshCourses(created);
+                publishStatus("Created course: " + created.getDisplayName());
+            }
+        }));
     }
 
     private void handleDeleteCourse() {
         if (selectedCourse == null) {
             return;
         }
+        Course target = selectedCourse;
         Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
         confirm.initOwner(getScene().getWindow());
         confirm.setTitle("Delete Course");
-        confirm.setHeaderText("Delete " + selectedCourse.getDisplayName() + " and all its files?");
+        confirm.setHeaderText("Delete " + target.getDisplayName() + " and all its files?");
         WindowsTitleBar.styleDialog(confirm, activeTheme);
 
         Optional<ButtonType> choice = confirm.showAndWait();
         if (choice.isEmpty() || choice.get() != ButtonType.OK) {
             return;
         }
-        try {
-            String name = selectedCourse.getDisplayName();
-            courseManager.deleteCourse(selectedCourse);
+        performDeleteCourse(target);
+    }
+
+    void performDeleteCourse(Course target) {
+        if (target == null) {
+            return;
+        }
+        String name = target.getDisplayName();
+        previewRequestSeq.incrementAndGet();
+        releasePreviewResources(false);
+        if (target.equals(selectedCourse)) {
             selectedCourse = null;
             selectedItem = null;
             setDirty(false);
-            refreshCourses();
-            publishStatus("Deleted course: " + name);
-        } catch (IOException ex) {
-            publishStatus("Delete failed: " + ex.getMessage());
         }
+        if (onActiveCourseDeleted != null) {
+            onActiveCourseDeleted.accept(target);
+        }
+        previewer.clearPdfMemoryAsync()
+                .exceptionally(ex -> null)
+                .thenCompose(v -> courseManager.deleteCourseAsync(target))
+                .whenComplete((v, err) -> Platform.runLater(() -> {
+                    if (disposed) {
+                        return;
+                    }
+                    refreshCourses();
+                    if (err != null) {
+                        publishStatus("Delete failed: " + unwrapCompletionError(err).getMessage());
+                    } else {
+                        publishStatus("Deleted course: " + name);
+                    }
+                }));
     }
 
     private void handleCreateItem() {
         if (selectedCourse == null) {
             return;
         }
+        Course targetCourse = selectedCourse;
+        CourseSection targetSection = selectedSection;
         TextInputDialog dialog = new TextInputDialog();
         dialog.initOwner(getScene().getWindow());
         dialog.setTitle("New Markdown File");
-        dialog.setHeaderText("New file in " + selectedCourse.getDisplayName() + " / " + selectedSection.getLabel());
+        dialog.setHeaderText("New file in " + targetCourse.getDisplayName() + " / " + targetSection.getLabel());
         dialog.setContentText("File title (leave blank to auto-number):");
         WindowsTitleBar.styleDialog(dialog, activeTheme);
 
@@ -972,29 +1188,42 @@ public class CourseTabView extends BorderPane {
         if (entered.isEmpty()) {
             return;
         }
-        try {
-            CourseItem created = courseManager.createItem(selectedCourse, selectedSection, entered.get(), null);
-            refreshItems(created);
-            publishStatus("Created " + created.getRelativeDisplayPath());
-        } catch (IllegalArgumentException | IOException ex) {
-            publishStatus("Could not create file: " + ex.getMessage());
-        }
+        String rawTitle = entered.get();
+        courseManager.createItemAsync(targetCourse, targetSection, rawTitle, null)
+                .whenComplete((created, err) -> Platform.runLater(() -> {
+                    if (disposed) {
+                        return;
+                    }
+                    if (err != null) {
+                        publishStatus("Could not create file: " + unwrapCompletionError(err).getMessage());
+                    } else if (created != null) {
+                        if (targetCourse.equals(selectedCourse) && targetSection == selectedSection) {
+                            refreshItems(created);
+                        }
+                        publishStatus("Created " + created.getRelativeDisplayPath());
+                    }
+                }));
     }
 
     private void handleDeleteItem() {
         if (selectedItem == null) {
             return;
         }
-        try {
-            String path = selectedItem.getRelativeDisplayPath();
-            courseManager.deleteItem(selectedItem);
-            selectedItem = null;
-            setDirty(false);
+        CourseItem target = selectedItem;
+        String path = target.getRelativeDisplayPath();
+        selectedItem = null;
+        setDirty(false);
+        courseManager.deleteItemAsync(target).whenComplete((v, err) -> Platform.runLater(() -> {
+            if (disposed) {
+                return;
+            }
             refreshItems();
-            publishStatus("Deleted " + path);
-        } catch (IOException ex) {
-            publishStatus("Delete failed: " + ex.getMessage());
-        }
+            if (err != null) {
+                publishStatus("Delete failed: " + unwrapCompletionError(err).getMessage());
+            } else {
+                publishStatus("Deleted " + path);
+            }
+        }));
     }
 
     private void handleSaveItem() {
@@ -1004,19 +1233,21 @@ public class CourseTabView extends BorderPane {
         CourseItem target = selectedItem;
         String content = editor.getText();
         setDirty(false);
-        AppExecutors.ioExecutor().execute(() -> {
-            try {
-                courseManager.saveItem(target, content);
-                Platform.runLater(() -> publishStatus("Saved " + target.getRelativeDisplayPath()));
-            } catch (IOException ex) {
-                Platform.runLater(() -> {
-                    if (target.equals(selectedItem)) {
-                        setDirty(true);
-                    }
-                    publishStatus("Save failed: " + ex.getMessage());
-                });
+        CompletableFuture<Void> writeFuture = courseManager.saveItemAsync(target, content);
+        trackPendingSave(writeFuture);
+        writeFuture.whenComplete((v, err) -> Platform.runLater(() -> {
+            if (disposed) {
+                return;
             }
-        });
+            if (err != null) {
+                if (target.equals(selectedItem)) {
+                    setDirty(true);
+                }
+                publishStatus("Save failed: " + unwrapCompletionError(err).getMessage());
+            } else {
+                publishStatus("Saved " + target.getRelativeDisplayPath());
+            }
+        }));
     }
 
     private void handleImportFilesDialog() {
@@ -1067,6 +1298,9 @@ public class CourseTabView extends BorderPane {
         };
 
         task.setOnSucceeded(ev -> {
+            if (disposed) {
+                return;
+            }
             ImportBatchResult result = task.getValue();
             if (result.importedCount > 0 && targetCourse.equals(selectedCourse) && targetSection == selectedSection) {
                 refreshItems(result.lastImported);
@@ -1081,7 +1315,11 @@ public class CourseTabView extends BorderPane {
                 publishStatus("Could not import: " + String.join(", ", result.errors));
             }
         });
-        task.setOnFailed(ev -> publishStatus("Import failed."));
+        task.setOnFailed(ev -> {
+            if (!disposed) {
+                publishStatus("Import failed.");
+            }
+        });
         CalendarService.backgroundExecutor().execute(task);
     }
 
@@ -1114,13 +1352,19 @@ public class CourseTabView extends BorderPane {
                     new ProcessBuilder("rundll32.exe", "url.dll,FileProtocolHandler", absPath).start();
                 }
             } catch (IOException ex) {
-                Platform.runLater(() ->
-                        publishStatus("Could not open " + target.getFileName() + ": " + ex.getMessage()));
+                Platform.runLater(() -> {
+                    if (!disposed) {
+                        publishStatus("Could not open " + target.getFileName() + ": " + ex.getMessage());
+                    }
+                });
             }
         });
     }
 
     private void loadItemIntoEditor(CourseItem item) {
+        if (disposed) {
+            return;
+        }
         if (selectedItem != null && !selectedItem.equals(item)) {
             flushPendingEdits();
         }
@@ -1137,46 +1381,39 @@ public class CourseTabView extends BorderPane {
                 showEditorMode();
                 editor.setDisable(true);
                 saveButton.setDisable(true);
-                editor.setText("Loading...");
-                AppExecutors.ioExecutor().execute(() -> {
-                    try {
-                        String text = courseManager.readItem(item);
-                        Platform.runLater(() -> {
-                            if (previewRequestSeq.get() != requestId || !item.equals(selectedItem)) {
-                                return;
-                            }
-                            loadingEditor = true;
-                            try {
-                                editor.setText(text);
-                                editor.setDisable(false);
-                                saveButton.setDisable(false);
-                                setDirty(false);
-                            } finally {
-                                loadingEditor = false;
-                            }
-                        });
-                    } catch (IOException ex) {
-                        Platform.runLater(() -> {
-                            if (previewRequestSeq.get() == requestId) {
-                                publishStatus("Could not read file: " + ex.getMessage());
-                            }
-                        });
+                editor.clear();
+                startSlowLoadHint(requestId, "Loading " + item.getFileName() + "...");
+                courseManager.readItemAsync(item).whenComplete((text, err) -> Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId || !item.equals(selectedItem)) {
+                        return;
                     }
-                });
+                    stopSlowLoadHint();
+                    if (err != null) {
+                        publishStatus("Could not read file: " + unwrapCompletionError(err).getMessage());
+                        return;
+                    }
+                    loadingEditor = true;
+                    try {
+                        editor.setText(text);
+                        editor.setDisable(false);
+                        saveButton.setDisable(false);
+                        setDirty(false);
+                    } finally {
+                        loadingEditor = false;
+                    }
+                }));
             } else {
                 saveButton.setDisable(true);
                 editor.setDisable(true);
                 loadNonMarkdownPreview(item, requestId);
             }
             setDirty(false);
-        } catch (IOException ex) {
-            publishStatus("Could not read file: " + ex.getMessage());
         } finally {
             loadingEditor = false;
         }
     }
 
-    private void loadNonMarkdownPreview(CourseItem item, long requestId) throws IOException {
+    private void loadNonMarkdownPreview(CourseItem item, long requestId) {
         Path filePath = item.getFilePath();
         CourseFilePreviewer.PreviewKind kind = previewer.detectKind(filePath);
         this.activePreviewKind = kind;
@@ -1187,66 +1424,114 @@ public class CourseTabView extends BorderPane {
                     hidePreviewNavBar();
                     showTextPreviewMode(RENDER_PAUSED_NOTICE);
                 } else {
-                    showTextPreviewMode("Loading PDF pages...");
+                    previewTextArea.clear();
+                    showContentNode(null);
+                    startSlowLoadHint(requestId, "Loading PDF pages...");
                     requestPdfLazyPreview(item, requestId);
                 }
                 break;
             case PPTX:
-                showTextPreviewMode("Loading PowerPoint slides...");
+                previewTextArea.clear();
+                showContentNode(null);
+                startSlowLoadHint(requestId, "Loading PowerPoint slides...");
                 requestPptxLoad(item, requestId);
                 break;
             case IMAGE:
-                showTextPreviewMode("Loading image preview...");
+                previewTextArea.clear();
+                showContentNode(null);
+                startSlowLoadHint(requestId, "Loading image preview...");
                 requestImagePreview(item, requestId);
                 break;
             case TEXT:
-                showTextPreviewMode("Loading text preview...");
+                previewTextArea.clear();
+                showContentNode(null);
+                startSlowLoadHint(requestId, "Loading text preview...");
                 requestTextPreview(item, requestId);
                 break;
             default:
-                long bytes = Files.size(filePath);
-                long kb = Math.max(1L, Math.round(bytes / 1024.0));
-                showTextPreviewMode("Stored locally at:\n"
-                        + filePath.toAbsolutePath() + "\n"
-                        + "Size: " + kb + " KB\n\n"
-                        + "No built-in preview for this file type.\n"
-                        + "Click 'Open File' above (or double-click in the list) to open it externally.");
+                previewTextArea.clear();
+                showContentNode(null);
+                AppExecutors.ioExecutor().execute(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    String sizeLine;
+                    try {
+                        long bytes = Files.size(filePath);
+                        long kb = Math.max(1L, Math.round(bytes / 1024.0));
+                        sizeLine = "Size: " + kb + " KB\n\n";
+                    } catch (IOException ex) {
+                        sizeLine = "";
+                    }
+                    String notice = "Stored locally at:\n"
+                            + filePath.toAbsolutePath() + "\n"
+                            + sizeLine
+                            + "No built-in preview for this file type.\n"
+                            + "Click 'Open File' above (or double-click in the list) to open it externally.";
+                    Platform.runLater(() -> {
+                        if (disposed || previewRequestSeq.get() != requestId) {
+                            return;
+                        }
+                        showTextPreviewMode(notice);
+                    });
+                });
                 break;
         }
     }
 
     private void requestPdfLazyPreview(CourseItem item, long requestId) {
+        if (disposed) {
+            return;
+        }
+        long expectedGen = previewer.getPdfRenderService().getRenderGeneration();
         AppExecutors.renderExecutor().execute(() -> {
+            if (disposed
+                    || previewRequestSeq.get() != requestId
+                    || previewer.getPdfRenderService().getRenderGeneration() != expectedGen) {
+                return;
+            }
             try {
-                PdfRenderService.PdfMetadata meta = previewer.inspectPdf(item.getFilePath());
+                PdfRenderService.PdfMetadata meta = previewer.inspectPdf(
+                        item.getFilePath(),
+                        expectedGen,
+                        () -> disposed || previewRequestSeq.get() != requestId
+                );
+                if (meta == null || disposed || previewRequestSeq.get() != requestId) {
+                    return;
+                }
                 int total = meta.getPageCount();
-                List<PdfPageSlot> slots = new ArrayList<>(total);
-                for (int i = 0; i < total; i++) {
+                int previewCount = Math.min(total, MAX_PREVIEW_PAGES);
+                List<PdfPageSlot> slots = new ArrayList<>(previewCount);
+                for (int i = 0; i < previewCount; i++) {
                     slots.add(new PdfPageSlot(
                             item.getFilePath(),
                             i,
-                            total,
+                            previewCount,
                             meta.getAspectRatio(i),
                             meta.getLastModifiedMillis(),
                             requestId
                     ));
                 }
                 Platform.runLater(() -> {
-                    if (previewRequestSeq.get() != requestId) {
+                    if (disposed || previewRequestSeq.get() != requestId) {
                         return;
                     }
+                    stopSlowLoadHint();
                     this.activePageIndex = 0;
-                    this.activeTotalPages = total;
+                    this.activeTotalPages = previewCount;
+                    this.activeFullPageCount = total;
                     pdfPagesListView.getItems().setAll(slots);
                     showAllPdfPagesMode();
                     pdfPagesListView.scrollTo(0);
-                    updatePreviewNavBar("Page 1 / " + total, 0, total);
+                    updatePreviewNavBar(formatPreviewNavLabel(0, previewCount, total), 0, previewCount);
+                    updatePreviewLimitBanner(previewCount, total, "pages", "document");
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> {
-                    if (previewRequestSeq.get() != requestId) {
+                    if (disposed || previewRequestSeq.get() != requestId) {
                         return;
                     }
+                    stopSlowLoadHint();
                     String msg = ex.getMessage();
                     if (msg == null || msg.isBlank()) {
                         msg = "Could not preview PDF.";
@@ -1259,125 +1544,173 @@ public class CourseTabView extends BorderPane {
     }
 
     private void requestPptxLoad(CourseItem item, long requestId) {
-        Task<CourseFilePreviewer.PptxPreview> task = new Task<>() {
-            @Override
-            protected CourseFilePreviewer.PptxPreview call() throws Exception {
-                return previewer.extractPptx(item.getFilePath());
-            }
-        };
-        task.setOnSucceeded(ev -> {
-            if (previewRequestSeq.get() != requestId) {
+        Path pptxPath = item.getFilePath();
+        AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || previewRequestSeq.get() != requestId) {
                 return;
             }
-            CourseFilePreviewer.PptxPreview pptx = task.getValue();
-            this.activePptxSlides = pptx.getSlides();
-            this.activePageIndex = 0;
-            this.activeTotalPages = activePptxSlides.size();
+            try {
+                int total = previewer.countPptxSlides(pptxPath);
+                int previewCount = Math.min(total, MAX_PREVIEW_PAGES);
+                String firstSlide = previewer.extractPptxSlide(pptxPath, 0);
+                byte[] thumbBytes = previewer.readPptxThumbnail(pptxPath);
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    this.activePptxPath = pptxPath;
+                    this.activePptxSlideCache.clear();
+                    this.activePptxSlideCache.put(0, firstSlide);
+                    this.activePageIndex = 0;
+                    this.activeTotalPages = previewCount;
+                    this.activeFullPageCount = total;
 
-            if (pptx.getThumbnailBytes() != null) {
-                Image thumb = new Image(new ByteArrayInputStream(pptx.getThumbnailBytes()), 320, 150, true, true);
-                pptxThumbView.setImage(thumb);
-                pptxThumbView.setVisible(true);
-                pptxThumbView.setManaged(true);
+                    if (thumbBytes != null) {
+                        Image thumb = new Image(new ByteArrayInputStream(thumbBytes), 320, 150, true, true);
+                        pptxThumbView.setImage(thumb);
+                        pptxThumbView.setVisible(true);
+                        pptxThumbView.setManaged(true);
+                    }
+                    showActivePptxSlide(firstSlide);
+                    updatePreviewLimitBanner(previewCount, total, "slides", "presentation");
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    String msg = "Could not extract slides from presentation.";
+                    if (ex.getMessage() != null) {
+                        msg = msg + "\n" + ex.getMessage();
+                    }
+                    hidePreviewNavBar();
+                    showTextPreviewMode(msg + "\n\nClick 'Open File' above to view this presentation in PowerPoint.");
+                });
             }
-            showActivePptxSlide();
         });
-        task.setOnFailed(ev -> {
-            if (previewRequestSeq.get() != requestId) {
-                return;
-            }
-            Throwable err = task.getException();
-            String msg = "Could not extract slides from presentation.";
-            if (err != null && err.getMessage() != null) {
-                msg = msg + "\n" + err.getMessage();
-            }
-            hidePreviewNavBar();
-            showTextPreviewMode(msg + "\n\nClick 'Open File' above to view this presentation in PowerPoint.");
-        });
-        CalendarService.backgroundExecutor().execute(task);
     }
 
-    private void showActivePptxSlide() {
-        if (activePptxSlides.isEmpty()) {
-            return;
-        }
-        String text = activePptxSlides.get(activePageIndex);
+    private void showActivePptxSlide(String text) {
         showTextPreviewMode(text);
-        updatePreviewNavBar("Slide " + (activePageIndex + 1) + " / " + activePptxSlides.size(), activePageIndex, activePptxSlides.size());
+        String navText;
+        if (activeFullPageCount > MAX_PREVIEW_PAGES) {
+            navText = formatPreviewNavLabel(activePageIndex, activeTotalPages, activeFullPageCount);
+        } else {
+            navText = "Slide " + (activePageIndex + 1) + " / " + activeTotalPages;
+        }
+        updatePreviewNavBar(navText, activePageIndex, activeTotalPages);
     }
 
     private void requestImagePreview(CourseItem item, long requestId) {
-        Task<Image> task = new Task<>() {
-            @Override
-            protected Image call() throws Exception {
-                return loadBoundedImage(item.getFilePath(), 1200);
-            }
-        };
-        task.setOnSucceeded(ev -> {
-            if (previewRequestSeq.get() != requestId) {
+        AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || previewRequestSeq.get() != requestId) {
                 return;
             }
-            previewImageView.setImage(task.getValue());
-            showImagePreviewMode();
-            updateImageFitWidth(imageScrollPane.getWidth());
-        });
-        task.setOnFailed(ev -> {
-            if (previewRequestSeq.get() != requestId) {
-                return;
+            try {
+                Image img = loadBoundedImage(item.getFilePath(), 1200);
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    previewImageView.setImage(img);
+                    showImagePreviewMode();
+                    updateImageFitWidth(imageScrollPane.getWidth());
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    showTextPreviewMode("Could not load image preview.\n\nClick 'Open File' above to open it externally.");
+                });
             }
-            showTextPreviewMode("Could not load image preview.\n\nClick 'Open File' above to open it externally.");
         });
-        CalendarService.backgroundExecutor().execute(task);
     }
 
     private void requestTextPreview(CourseItem item, long requestId) {
-        Task<String> task = new Task<>() {
-            @Override
-            protected String call() throws Exception {
-                return previewer.extractTextPreview(item.getFilePath());
-            }
-        };
-        task.setOnSucceeded(ev -> {
-            if (previewRequestSeq.get() != requestId) {
+        AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || previewRequestSeq.get() != requestId) {
                 return;
             }
-            showTextPreviewMode(task.getValue());
-        });
-        task.setOnFailed(ev -> {
-            if (previewRequestSeq.get() != requestId) {
-                return;
+            try {
+                String text = previewer.extractTextPreview(item.getFilePath());
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    showTextPreviewMode(text);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    if (disposed || previewRequestSeq.get() != requestId) {
+                        return;
+                    }
+                    stopSlowLoadHint();
+                    showTextPreviewMode("Could not load text preview.\n\nClick 'Open File' above to open it externally.");
+                });
             }
-            showTextPreviewMode("Could not load text preview.\n\nClick 'Open File' above to open it externally.");
         });
-        CalendarService.backgroundExecutor().execute(task);
     }
 
     private void stepPreviewPage(int delta) {
         if (selectedItem == null) {
             return;
         }
-        if (activePreviewKind == CourseFilePreviewer.PreviewKind.PPTX && !activePptxSlides.isEmpty()) {
-            int next = Math.max(0, Math.min(activePptxSlides.size() - 1, activePageIndex + delta));
+        if (activePreviewKind == CourseFilePreviewer.PreviewKind.PPTX && activeTotalPages > 0 && activePptxPath != null) {
+            int next = Math.max(0, Math.min(activeTotalPages - 1, activePageIndex + delta));
             if (next != activePageIndex) {
                 activePageIndex = next;
-                showActivePptxSlide();
+                String cached = activePptxSlideCache.get(next);
+                if (cached != null) {
+                    showActivePptxSlide(cached);
+                    return;
+                }
+                Path path = activePptxPath;
+                long reqId = previewRequestSeq.incrementAndGet();
+                AppExecutors.ioExecutor().execute(() -> {
+                    if (disposed || previewRequestSeq.get() != reqId) {
+                        return;
+                    }
+                    try {
+                        String slideText = previewer.extractPptxSlide(path, next);
+                        Platform.runLater(() -> {
+                            if (disposed || previewRequestSeq.get() != reqId || !path.equals(activePptxPath)) {
+                                return;
+                            }
+                            activePptxSlideCache.put(next, slideText);
+                            showActivePptxSlide(slideText);
+                        });
+                    } catch (Exception ex) {
+                        Platform.runLater(() -> {
+                            if (disposed || previewRequestSeq.get() != reqId) {
+                                return;
+                            }
+                            showTextPreviewMode("Could not read slide " + (next + 1) + ": " + ex.getMessage());
+                        });
+                    }
+                });
             }
         } else if (activePreviewKind == CourseFilePreviewer.PreviewKind.PDF && activeTotalPages > 0) {
             int next = Math.max(0, Math.min(activeTotalPages - 1, activePageIndex + delta));
             if (next != activePageIndex) {
                 activePageIndex = next;
                 pdfPagesListView.scrollTo(next);
-                updatePreviewNavBar("Page " + (next + 1) + " / " + activeTotalPages, next, activeTotalPages);
+                updatePreviewNavBar(formatPreviewNavLabel(next, activeTotalPages, activeFullPageCount), next, activeTotalPages);
             }
         }
     }
 
     private double computePdfSlotTargetWidth() {
-        double viewportW = Math.max(260.0, pdfPagesListView.getWidth() - 46.0);
+        double viewportW = Math.max(180.0, pdfPagesListView.getWidth() - 40.0);
         if (pdfZoomFit) {
             return Math.min(760.0, viewportW);
         }
-        return Math.max(260.0, Math.min(1800.0, 740.0 * pdfZoomFactor));
+        return Math.max(180.0, Math.min(1800.0, 740.0 * pdfZoomFactor));
     }
 
     private void adjustPdfZoom(double delta) {
@@ -1413,7 +1746,11 @@ public class CourseTabView extends BorderPane {
 
     private Image loadBoundedImage(Path imagePath, int maxWidth) throws IOException {
         try (InputStream is = Files.newInputStream(imagePath)) {
-            return new Image(is, maxWidth, 0, true, true);
+            Image loaded = new Image(is, maxWidth, 0, true, true);
+            if (loaded.isError()) {
+                throw new IOException("Corrupt or unreadable image", loaded.getException());
+            }
+            return loaded;
         }
     }
 
@@ -1441,6 +1778,7 @@ public class CourseTabView extends BorderPane {
     }
 
     private void showEditorMode() {
+        hidePreviewLimitBanner();
         showContentNode(editor);
     }
 
@@ -1451,6 +1789,7 @@ public class CourseTabView extends BorderPane {
     }
 
     private void showImagePreviewMode() {
+        hidePreviewLimitBanner();
         imageScrollPane.setVvalue(0.0);
         showContentNode(imageScrollPane);
     }
@@ -1480,6 +1819,32 @@ public class CourseTabView extends BorderPane {
         previewNavBar.setManaged(true);
     }
 
+    private String formatPreviewNavLabel(int index, int previewCount, int fullCount) {
+        if (fullCount > MAX_PREVIEW_PAGES) {
+            return "Preview " + (index + 1) + " / " + previewCount + " (" + fullCount + " total)";
+        }
+        return "Page " + (index + 1) + " / " + previewCount;
+    }
+
+    private void updatePreviewLimitBanner(int previewCount, int fullCount, String unitPlural, String containerNoun) {
+        if (fullCount > MAX_PREVIEW_PAGES) {
+            previewLimitLabel.setText(
+                    "Previewing first " + previewCount + " of " + fullCount + " " + unitPlural
+                            + " — click Render All to view the full " + containerNoun + "."
+            );
+            previewLimitBanner.setVisible(true);
+            previewLimitBanner.setManaged(true);
+        } else {
+            hidePreviewLimitBanner();
+        }
+    }
+
+    private void hidePreviewLimitBanner() {
+        previewLimitLabel.setText("");
+        previewLimitBanner.setVisible(false);
+        previewLimitBanner.setManaged(false);
+    }
+
     private void hidePreviewNavBar() {
         previewNavBar.setVisible(false);
         previewNavBar.setManaged(false);
@@ -1488,6 +1853,7 @@ public class CourseTabView extends BorderPane {
         setButtonVisible(zoomFitButton, false);
         zoomReadoutLabel.setVisible(false);
         zoomReadoutLabel.setManaged(false);
+        hidePreviewLimitBanner();
     }
 
     private void setButtonVisible(Button button, boolean visible) {
@@ -1500,6 +1866,7 @@ public class CourseTabView extends BorderPane {
     }
 
     private void releasePreviewResources(boolean clearSharedPdfCache) {
+        stopSlowLoadHint();
         for (PdfPageCell cell : activePdfCells.keySet()) {
             if (cell != null) {
                 cell.clearVisualState();
@@ -1510,9 +1877,11 @@ public class CourseTabView extends BorderPane {
         pptxThumbView.setImage(null);
         pptxThumbView.setVisible(false);
         pptxThumbView.setManaged(false);
-        activePptxSlides = List.of();
+        activePptxPath = null;
+        activePptxSlideCache.clear();
         activePageIndex = 0;
         activeTotalPages = 0;
+        activeFullPageCount = 0;
         if (clearSharedPdfCache) {
             previewer.clearPdfMemory();
         }
@@ -1528,35 +1897,154 @@ public class CourseTabView extends BorderPane {
         releasePreviewResources(clearSharedPdfCache);
         if (selectedItem != null && !selectedItem.isMarkdown()) {
             previewTextArea.clear();
+            showContentNode(null);
         }
     }
 
-    public void ensureActivePreviewLoaded() {
-        if (selectedItem != null && !selectedItem.isMarkdown()) {
-            if (renderOpen && previewer.detectKind(selectedItem.getFilePath()) == CourseFilePreviewer.PreviewKind.PDF) {
-                activePreviewKind = CourseFilePreviewer.PreviewKind.PDF;
-                hidePreviewNavBar();
-                showTextPreviewMode(RENDER_PAUSED_NOTICE);
+    public void syncWithDiskOnTabActivated() {
+        if (disposed || selectedCourse == null) {
+            return;
+        }
+        CourseItem targetItem = selectedItem;
+        if (targetItem != null && targetItem.isMarkdown() && !dirty) {
+            courseManager.readItemAsync(targetItem).whenComplete((diskText, err) -> Platform.runLater(() -> {
+                if (disposed || err != null || dirty || !targetItem.equals(selectedItem)) {
+                    return;
+                }
+                if (!Objects.equals(diskText, editor.getText())) {
+                    loadingEditor = true;
+                    try {
+                        editor.setText(diskText);
+                        editor.setDisable(false);
+                        saveButton.setDisable(false);
+                        setDirty(false);
+                    } finally {
+                        loadingEditor = false;
+                    }
+                }
+            }));
+        }
+        Course targetCourse = selectedCourse;
+        CourseSection targetSection = selectedSection;
+        CourseSortOrder targetOrder = activeSortOrder;
+        AppExecutors.ioExecutor().execute(() -> {
+            if (disposed) {
                 return;
             }
-            boolean emptyPreview = !pdfPagesListView.isVisible()
-                    && !imageScrollPane.isVisible()
-                    && (!previewBox.isVisible() || previewTextArea.getText().isEmpty());
-            if (emptyPreview) {
-                long requestId = previewRequestSeq.incrementAndGet();
-                try {
-                    loadNonMarkdownPreview(selectedItem, requestId);
-                } catch (IOException ex) {
-                    publishStatus("Could not read file: " + ex.getMessage());
-                }
+            try {
+                List<Course> courses = courseManager.listCourses();
+                List<CourseItem> items = courseManager.listItems(targetCourse, targetSection, targetOrder);
+                Platform.runLater(() -> {
+                    if (disposed) {
+                        return;
+                    }
+                    if (!courses.equals(allCourses)) {
+                        allCourses = courses;
+                        if (dirty && selectedCourse != null && courses.contains(selectedCourse)) {
+                            List<Course> filtered = new ArrayList<>();
+                            for (Course course : allCourses) {
+                                if (filterText.isEmpty() || course.getDisplayName().toLowerCase(Locale.ROOT).contains(filterText)) {
+                                    filtered.add(course);
+                                }
+                            }
+                            if (filtered.contains(selectedCourse)) {
+                                suppressCourseSelectionReload = true;
+                                try {
+                                    courseListView.getItems().setAll(filtered);
+                                    courseListView.getSelectionModel().select(selectedCourse);
+                                } finally {
+                                    suppressCourseSelectionReload = false;
+                                }
+                            } else {
+                                applyCourseFilter(selectedCourse);
+                            }
+                        } else {
+                            applyCourseFilter(selectedCourse);
+                        }
+                    }
+                    if (targetCourse.equals(selectedCourse)
+                            && targetSection == selectedSection
+                            && !items.equals(new ArrayList<>(itemListView.getItems()))) {
+                        CourseItem prevSel = selectedItem;
+                        boolean preserveDirtyEditor = dirty && prevSel != null && items.contains(prevSel);
+                        if (preserveDirtyEditor) {
+                            suppressItemSelectionReload = true;
+                            try {
+                                itemListView.getItems().setAll(items);
+                                itemListView.getSelectionModel().select(prevSel);
+                            } finally {
+                                suppressItemSelectionReload = false;
+                            }
+                        } else {
+                            itemListView.getItems().setAll(items);
+                            if (prevSel != null && items.contains(prevSel)) {
+                                itemListView.getSelectionModel().select(prevSel);
+                            }
+                        }
+                    }
+                });
+            } catch (IOException ignored) {
             }
+        });
+    }
+
+    public void ensureActivePreviewLoaded() {
+        if (disposed || selectedItem == null || selectedItem.isMarkdown()) {
+            return;
+        }
+        CourseFilePreviewer.PreviewKind kind = previewer.detectKind(selectedItem.getFilePath());
+        if (renderOpen && kind == CourseFilePreviewer.PreviewKind.PDF) {
+            activePreviewKind = CourseFilePreviewer.PreviewKind.PDF;
+            hidePreviewNavBar();
+            showTextPreviewMode(RENDER_PAUSED_NOTICE);
+            return;
+        }
+        boolean emptyPreview = (!pdfPagesListView.isVisible() && !imageScrollPane.isVisible() && !previewBox.isVisible())
+                || (pdfPagesListView.isVisible() && pdfPagesListView.getItems().isEmpty())
+                || (imageScrollPane.isVisible() && previewImageView.getImage() == null)
+                || (previewBox.isVisible() && (previewTextArea.getText().isEmpty()
+                || (!renderOpen && RENDER_PAUSED_NOTICE.equals(previewTextArea.getText()))));
+        if (emptyPreview) {
+            long requestId = previewRequestSeq.incrementAndGet();
+            loadNonMarkdownPreview(selectedItem, requestId);
         }
     }
 
     public void shutdownPreviewer() {
+        disposed = true;
+        coursesRequestSeq.incrementAndGet();
+        itemsRequestSeq.incrementAndGet();
         previewRequestSeq.incrementAndGet();
+        stopSlowLoadHint();
+        if (pdfResizeDebounce != null) {
+            pdfResizeDebounce.stop();
+        }
+        railRevealFade.stop();
+        coursesRail.setOpacity(1.0);
         releasePreviewResources();
         previewer.cleanupAllPdfCaches();
+    }
+
+    private void startSlowLoadHint(long requestId, String message) {
+        slowLoadHint.stop();
+        slowLoadHint.setOnFinished(e -> {
+            if (!disposed && previewRequestSeq.get() == requestId) {
+                publishStatus(message);
+            }
+        });
+        slowLoadHint.playFromStart();
+    }
+
+    private void stopSlowLoadHint() {
+        slowLoadHint.stop();
+    }
+
+    private static Throwable unwrapCompletionError(Throwable err) {
+        Throwable cur = err;
+        while (cur instanceof CompletionException && cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur;
     }
 
     private void clearEditor() {
@@ -1589,7 +2077,7 @@ public class CourseTabView extends BorderPane {
         if (selectedCourse == null) {
             return;
         }
-        flushPendingEdits();
+        CompletableFuture<Void> pendingSave = flushPendingEditsAsync();
         Course targetCourse = selectedCourse;
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Export Course Study Zip");
@@ -1603,12 +2091,20 @@ public class CourseTabView extends BorderPane {
         Task<Void> task = new Task<>() {
             @Override
             protected Void call() throws Exception {
+                pendingSave.join();
                 courseExporter.exportCourse(targetCourse, file.toPath());
                 return null;
             }
         };
-        task.setOnSucceeded(ev -> publishStatus("Exported " + targetCourse.getDisplayName() + " to " + file.getAbsolutePath()));
+        task.setOnSucceeded(ev -> {
+            if (!disposed) {
+                publishStatus("Exported " + targetCourse.getDisplayName() + " to " + file.getAbsolutePath());
+            }
+        });
         task.setOnFailed(ev -> {
+            if (disposed) {
+                return;
+            }
             Throwable err = task.getException();
             if (err != null) {
                 publishStatus("Export failed: " + err.getMessage());
@@ -1620,7 +2116,7 @@ public class CourseTabView extends BorderPane {
     }
 
     public void exportAllCourses() {
-        flushPendingEdits();
+        CompletableFuture<Void> pendingSave = flushPendingEditsAsync();
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Export All Courses Study Zip");
         chooser.setInitialFileName("all-courses-study.zip");
@@ -1633,12 +2129,20 @@ public class CourseTabView extends BorderPane {
         Task<Void> task = new Task<>() {
             @Override
             protected Void call() throws Exception {
+                pendingSave.join();
                 courseExporter.exportAllCourses(file.toPath());
                 return null;
             }
         };
-        task.setOnSucceeded(ev -> publishStatus("Exported all courses to " + file.getAbsolutePath()));
+        task.setOnSucceeded(ev -> {
+            if (!disposed) {
+                publishStatus("Exported all courses to " + file.getAbsolutePath());
+            }
+        });
         task.setOnFailed(ev -> {
+            if (disposed) {
+                return;
+            }
             Throwable err = task.getException();
             if (err != null) {
                 publishStatus("Export failed: " + err.getMessage());

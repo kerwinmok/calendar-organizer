@@ -34,6 +34,7 @@ import javafx.util.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -71,6 +72,10 @@ public class StudyWorkspaceView extends BorderPane {
     private Runnable onCalendarDataChanged;
     private boolean fullScreenState;
     private boolean suppressingLayoutEvents;
+    private long layoutGeneration;
+    private boolean userAdjustedDividers;
+    private volatile boolean disposed;
+    private volatile boolean initialCoursesRefreshPending;
 
     private static DataFormat resolvePaneDragFormat() {
         DataFormat existing = DataFormat.lookupMimeType("application/x-calendarorganizer-pane");
@@ -123,6 +128,7 @@ public class StudyWorkspaceView extends BorderPane {
         setCenter(splitContainer);
 
         initializeFromConfig();
+        initialCoursesRefreshPending = true;
         refreshCoursesAsync();
     }
 
@@ -205,9 +211,11 @@ public class StudyWorkspaceView extends BorderPane {
         ComboBox<WorkspacePaneType> typeBox = new ComboBox<>();
         typeBox.getItems().setAll(WorkspacePaneType.values());
         typeBox.setValue(state.getType());
+        typeBox.setMinWidth(50);
 
         Button closeBtn = new Button("×");
         closeBtn.getStyleClass().add("workspace-close-btn");
+        closeBtn.setMinWidth(Region.USE_PREF_SIZE);
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -216,12 +224,15 @@ public class StudyWorkspaceView extends BorderPane {
         header.getStyleClass().add("workspace-pane-header");
         header.setAlignment(Pos.CENTER_LEFT);
         header.setPadding(new Insets(5, 8, 5, 8));
+        header.setMinWidth(0);
 
         BorderPane frame = new BorderPane();
         frame.getStyleClass().add("workspace-pane");
+        frame.setMinSize(0, 0);
         frame.setTop(header);
 
         WorkspacePaneContent content = createPaneContent(state);
+        content.getView().setMinSize(0, 0);
         frame.setCenter(content.getView());
         content.setActiveTheme(resolvedTheme);
 
@@ -365,8 +376,9 @@ public class StudyWorkspaceView extends BorderPane {
         WorkspaceLayoutConfig.PaneState newState = new WorkspaceLayoutConfig.PaneState(type);
         PaneSlot slot = buildSlot(newState);
         slots.add(slot);
-        slot.content.refreshCourses(cachedCourses, preferredCourse());
+        resetDividersForStructuralChange();
         rebuildLayoutGraph();
+        slot.content.refreshCourses(cachedCourses, preferredCourse());
         updateToolbarControls();
         scheduleLayoutSave();
         publishStatus("Added " + type.getDisplayName() + " pane.");
@@ -374,9 +386,10 @@ public class StudyWorkspaceView extends BorderPane {
 
     private void swapPaneType(PaneSlot slot, WorkspacePaneType nextType) {
         slot.content.flushPendingEdits();
-        slot.content.releaseResources();
+        slot.content.shutdown();
         slot.state.setType(nextType);
         slot.content = createPaneContent(slot.state);
+        slot.content.getView().setMinSize(0, 0);
         slot.frame.setCenter(slot.content.getView());
         slot.content.setActiveTheme(resolvedTheme);
         slot.content.refreshCourses(cachedCourses, preferredCourse());
@@ -400,12 +413,19 @@ public class StudyWorkspaceView extends BorderPane {
         }
         captureLiveDividersIntoConfig();
         slot.content.flushPendingEdits();
-        slot.content.releaseResources();
+        slot.content.shutdown();
         slots.remove(slot);
+        resetDividersForStructuralChange();
         rebuildLayoutGraph();
         updateToolbarControls();
         scheduleLayoutSave();
         publishStatus("Closed pane.");
+    }
+
+    private void resetDividersForStructuralChange() {
+        layoutConfig.setPrimaryDividers(List.of());
+        layoutConfig.setFirstGroupDividers(List.of());
+        layoutConfig.setSecondGroupDividers(List.of());
     }
 
     private void applyStudyTrioLayout() {
@@ -428,6 +448,8 @@ public class StudyWorkspaceView extends BorderPane {
 
     private void rebuildLayoutGraph() {
         suppressingLayoutEvents = true;
+        long myGen = ++layoutGeneration;
+        userAdjustedDividers = false;
         try {
             primarySplit = null;
             firstGroupSplit = null;
@@ -477,13 +499,23 @@ public class StudyWorkspaceView extends BorderPane {
                 splitContainer.getChildren().setAll(primarySplit);
             }
 
-            // Re-apply after CSS/layout pass so saved ratios are not overwritten by default 0.5 skin layout.
+            SplitPane pSplit = primarySplit;
+            SplitPane g1Split = firstGroupSplit;
+            SplitPane g2Split = secondGroupSplit;
+            List<Double> pDiv = List.copyOf(layoutConfig.getPrimaryDividers());
+            List<Double> g1Div = List.copyOf(layoutConfig.getFirstGroupDividers());
+            List<Double> g2Div = List.copyOf(layoutConfig.getSecondGroupDividers());
+
+            // Re-apply after CSS/layout pass only if no user adjustment or newer layout rebuild occurred.
             Platform.runLater(() -> {
+                if (disposed || myGen != layoutGeneration || userAdjustedDividers) {
+                    return;
+                }
                 suppressingLayoutEvents = true;
                 try {
-                    applyDividerPositions(primarySplit, layoutConfig.getPrimaryDividers());
-                    applyDividerPositions(firstGroupSplit, layoutConfig.getFirstGroupDividers());
-                    applyDividerPositions(secondGroupSplit, layoutConfig.getSecondGroupDividers());
+                    applyDividerPositions(pSplit, pDiv);
+                    applyDividerPositions(g1Split, g1Div);
+                    applyDividerPositions(g2Split, g2Div);
                 } finally {
                     suppressingLayoutEvents = false;
                 }
@@ -537,6 +569,7 @@ public class StudyWorkspaceView extends BorderPane {
         for (SplitPane.Divider divider : split.getDividers()) {
             divider.positionProperty().addListener((obs, oldVal, newVal) -> {
                 if (!suppressingLayoutEvents) {
+                    userAdjustedDividers = true;
                     scheduleLayoutSave();
                 }
             });
@@ -571,6 +604,9 @@ public class StudyWorkspaceView extends BorderPane {
     }
 
     private void scheduleLayoutSave() {
+        if (disposed) {
+            return;
+        }
         saveDebounce.playFromStart();
     }
 
@@ -588,19 +624,33 @@ public class StudyWorkspaceView extends BorderPane {
     }
 
     public void refreshCoursesAsync() {
+        if (disposed) {
+            return;
+        }
         long seq = coursesLoadSeq.incrementAndGet();
         AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || coursesLoadSeq.get() != seq) {
+                initialCoursesRefreshPending = false;
+                return;
+            }
             try {
                 List<Course> loaded = courseManager.listCourses();
                 Platform.runLater(() -> {
-                    if (coursesLoadSeq.get() != seq) {
+                    initialCoursesRefreshPending = false;
+                    if (disposed || coursesLoadSeq.get() != seq) {
                         return;
                     }
                     cachedCourses = loaded;
                     applyCoursesToAllSlots();
                 });
             } catch (java.io.IOException ex) {
-                Platform.runLater(() -> publishStatus("Could not load courses: " + ex.getMessage()));
+                Platform.runLater(() -> {
+                    initialCoursesRefreshPending = false;
+                    if (disposed || coursesLoadSeq.get() != seq) {
+                        return;
+                    }
+                    publishStatus("Could not load courses: " + ex.getMessage());
+                });
             }
         });
     }
@@ -656,20 +706,36 @@ public class StudyWorkspaceView extends BorderPane {
     }
 
     public void flushPendingEdits() {
+        flushPendingEditsAsync();
+    }
+
+    public CompletableFuture<Void> flushPendingEditsAsync() {
         if (saveDebounce.getStatus() == Animation.Status.RUNNING) {
             saveDebounce.stop();
             persistCurrentLayout();
         }
+        List<CompletableFuture<Void>> futures = new ArrayList<>(slots.size());
         for (PaneSlot slot : slots) {
-            slot.content.flushPendingEdits();
+            futures.add(slot.content.flushPendingEditsAsync());
         }
+        if (futures.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
     }
 
     public void onTabActivated() {
-        refreshCoursesAsync();
+        if (disposed) {
+            return;
+        }
+        if (!initialCoursesRefreshPending) {
+            refreshCoursesAsync();
+        }
         for (PaneSlot slot : slots) {
             if (slot.content instanceof CalendarWorkspacePane) {
                 ((CalendarWorkspacePane) slot.content).refreshCalendar();
+            } else if (slot.content instanceof NotesWorkspacePane) {
+                ((NotesWorkspacePane) slot.content).reloadActiveNoteIfChanged();
             }
         }
     }
@@ -677,7 +743,9 @@ public class StudyWorkspaceView extends BorderPane {
     public void onTabDeactivated() {
         flushPendingEdits();
         for (PaneSlot slot : slots) {
-            slot.content.releaseResources();
+            if (slot.content instanceof LectureWorkspacePane) {
+                slot.content.releaseResources();
+            }
         }
     }
 
@@ -691,13 +759,18 @@ public class StudyWorkspaceView extends BorderPane {
     }
 
     public void shutdown() {
+        disposed = true;
+        coursesLoadSeq.incrementAndGet();
         releaseTransientCaches();
+        for (PaneSlot slot : slots) {
+            slot.content.shutdown();
+        }
     }
 
     private void clearAllSlotContents() {
         for (PaneSlot slot : slots) {
             slot.content.flushPendingEdits();
-            slot.content.releaseResources();
+            slot.content.shutdown();
         }
     }
 

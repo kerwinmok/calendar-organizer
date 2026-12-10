@@ -18,15 +18,19 @@ import javafx.scene.control.ListCell;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextInputDialog;
 import javafx.scene.layout.BorderPane;
-import javafx.scene.layout.HBox;
-import javafx.scene.layout.Priority;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.Region;
 import javafx.util.Duration;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -47,12 +51,14 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
 
     private final PauseTransition autosaveTimer = new PauseTransition(Duration.millis(1200));
     private final AtomicLong itemLoadSeq = new AtomicLong(0L);
+    private final Set<CompletableFuture<Void>> pendingSaveFutures = ConcurrentHashMap.newKeySet();
 
     private UiTheme resolvedTheme = UiTheme.CHARCOAL;
     private CourseItem activeItem;
     private boolean updatingSelectors;
     private boolean loadingNote;
     private boolean dirty;
+    private volatile boolean disposed;
 
     public NotesWorkspacePane(
             CourseManager courseManager,
@@ -69,18 +75,20 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
         configureEditor();
 
         saveStateLabel.getStyleClass().add("dim-label");
+        saveStateLabel.setMinWidth(0);
+        newNoteBtn.setMinWidth(Region.USE_PREF_SIZE);
+        saveNowBtn.setMinWidth(Region.USE_PREF_SIZE);
         newNoteBtn.setOnAction(e -> handleCreateNewNote());
         saveNowBtn.setOnAction(e -> saveActiveNoteAsync());
         saveNowBtn.setDisable(true);
         newNoteBtn.setDisable(true);
 
-        Region spacer = new Region();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
-
-        HBox subBar = new HBox(6, courseBox, sectionBox, noteBox, newNoteBtn, saveNowBtn, spacer, saveStateLabel);
+        FlowPane subBar = new FlowPane(4, 4, courseBox, sectionBox, noteBox, newNoteBtn, saveNowBtn, saveStateLabel);
         subBar.getStyleClass().add("workspace-subbar");
         subBar.setAlignment(Pos.CENTER_LEFT);
-        subBar.setPadding(new Insets(6, 10, 6, 10));
+        subBar.setPadding(new Insets(5, 8, 5, 8));
+        subBar.setMinWidth(0);
+        setMinSize(0, 0);
 
         setTop(subBar);
         setCenter(editor);
@@ -88,6 +96,7 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
 
     private void configureSelectors() {
         WorkspaceUiHelpers.configureCourseBox(courseBox, "Course...", 135);
+        courseBox.setMinWidth(45);
         courseBox.setOnAction(e -> {
             if (updatingSelectors) {
                 return;
@@ -109,6 +118,7 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
 
         sectionBox.getItems().setAll(CourseSection.values());
         sectionBox.setValue(CourseSection.NOTES);
+        sectionBox.setMinWidth(45);
         sectionBox.setPrefWidth(105);
         sectionBox.setCellFactory(list -> new ListCell<>() {
             @Override
@@ -140,6 +150,7 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
             reloadMarkdownListAsync(null);
         });
 
+        noteBox.setMinWidth(55);
         noteBox.setPrefWidth(160);
         noteBox.setCellFactory(list -> new ListCell<>() {
             @Override
@@ -191,6 +202,9 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
     }
 
     private void reloadMarkdownListAsync(String selectFileName) {
+        if (disposed) {
+            return;
+        }
         Course course = courseBox.getValue();
         CourseSection section = sectionBox.getValue();
         if (course == null || section == null) {
@@ -199,6 +213,9 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
         }
         long seq = itemLoadSeq.incrementAndGet();
         AppExecutors.ioExecutor().execute(() -> {
+            if (disposed || itemLoadSeq.get() != seq) {
+                return;
+            }
             try {
                 List<CourseItem> items = courseManager.listItems(course, section, CourseSortOrder.NAME_ASC);
                 List<CourseItem> markdownOnly = new ArrayList<>();
@@ -208,7 +225,7 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
                     }
                 }
                 Platform.runLater(() -> {
-                    if (itemLoadSeq.get() != seq) {
+                    if (disposed || itemLoadSeq.get() != seq) {
                         return;
                     }
                     updatingSelectors = true;
@@ -223,6 +240,9 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
                 });
             } catch (IOException ex) {
                 Platform.runLater(() -> {
+                    if (disposed || itemLoadSeq.get() != seq) {
+                        return;
+                    }
                     saveStateLabel.setText("Error");
                     publishStatus("Could not list course notes: " + ex.getMessage());
                 });
@@ -251,38 +271,63 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
         return items.get(0);
     }
 
+    public void reloadActiveNoteIfChanged() {
+        if (!disposed && activeItem != null && !dirty) {
+            loadNoteIntoEditorAsync(activeItem);
+        }
+    }
+
     private void loadNoteIntoEditorAsync(CourseItem item) {
+        if (disposed) {
+            return;
+        }
         if (item == null) {
             clearNoteEditor();
             return;
         }
-        long seq = itemLoadSeq.incrementAndGet();
-        AppExecutors.ioExecutor().execute(() -> {
+        if (!item.equals(activeItem)) {
+            loadingNote = true;
             try {
-                String content = courseManager.readItem(item);
-                Platform.runLater(() -> {
-                    if (itemLoadSeq.get() != seq) {
-                        return;
-                    }
-                    loadingNote = true;
-                    try {
-                        activeItem = item;
-                        editor.setDisable(false);
-                        editor.setText(content);
-                        dirty = false;
-                        saveNowBtn.setDisable(true);
-                        saveStateLabel.setText("Saved");
-                    } finally {
-                        loadingNote = false;
-                    }
-                });
-            } catch (IOException ex) {
-                Platform.runLater(() -> {
-                    saveStateLabel.setText("Load failed");
-                    publishStatus("Failed to read note: " + ex.getMessage());
-                });
+                editor.setDisable(true);
+                saveNowBtn.setDisable(true);
+            } finally {
+                loadingNote = false;
             }
-        });
+        }
+        long seq = itemLoadSeq.incrementAndGet();
+        courseManager.readItemAsync(item).whenComplete((content, err) -> Platform.runLater(() -> {
+            if (disposed || itemLoadSeq.get() != seq) {
+                return;
+            }
+            if (err != null) {
+                saveStateLabel.setText("Load failed");
+                publishStatus("Failed to read note: " + unwrapCompletionError(err).getMessage());
+                return;
+            }
+            if (item.equals(activeItem) && dirty) {
+                editor.setDisable(false);
+                saveNowBtn.setDisable(false);
+                saveStateLabel.setText("Unsaved");
+                return;
+            }
+            if (item.equals(activeItem) && !dirty && Objects.equals(content, editor.getText())) {
+                editor.setDisable(false);
+                saveNowBtn.setDisable(true);
+                saveStateLabel.setText("Saved");
+                return;
+            }
+            loadingNote = true;
+            try {
+                activeItem = item;
+                editor.setDisable(false);
+                editor.setText(content);
+                dirty = false;
+                saveNowBtn.setDisable(true);
+                saveStateLabel.setText("Saved");
+            } finally {
+                loadingNote = false;
+            }
+        }));
     }
 
     private void clearNoteEditor() {
@@ -321,7 +366,13 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
             return;
         }
         String rawTitle = input.get().trim();
+        if (disposed) {
+            return;
+        }
         AppExecutors.ioExecutor().execute(() -> {
+            if (disposed) {
+                return;
+            }
             try {
                 CourseItem created = courseManager.createItem(
                         course,
@@ -330,18 +381,25 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
                         "# " + rawTitle + "\n\n"
                 );
                 Platform.runLater(() -> {
+                    if (disposed) {
+                        return;
+                    }
                     reloadMarkdownListAsync(created.getFileName());
                     publishStatus("Created note " + created.getRelativeDisplayPath());
                 });
             } catch (IOException ex) {
-                Platform.runLater(() -> publishStatus("Could not create note: " + ex.getMessage()));
+                Platform.runLater(() -> {
+                    if (!disposed) {
+                        publishStatus("Could not create note: " + ex.getMessage());
+                    }
+                });
             }
         });
     }
 
     private void saveActiveNoteAsync() {
         autosaveTimer.stop();
-        if (!dirty || activeItem == null) {
+        if (disposed || !dirty || activeItem == null) {
             return;
         }
         CourseItem itemToSave = activeItem;
@@ -350,24 +408,26 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
         saveNowBtn.setDisable(true);
         saveStateLabel.setText("Saving...");
 
-        AppExecutors.ioExecutor().execute(() -> {
-            try {
-                courseManager.saveItem(itemToSave, textToSave);
-                Platform.runLater(() -> {
-                    if (!dirty && itemToSave.equals(activeItem)) {
-                        saveStateLabel.setText("Saved");
-                    }
-                    publishStatus("Saved " + itemToSave.getRelativeDisplayPath());
-                });
-            } catch (IOException ex) {
-                Platform.runLater(() -> {
+        CompletableFuture<Void> writeFuture = courseManager.saveItemAsync(itemToSave, textToSave);
+        trackPendingSave(writeFuture);
+        writeFuture.whenComplete((v, err) -> Platform.runLater(() -> {
+            if (disposed) {
+                return;
+            }
+            if (err != null) {
+                if (itemToSave.equals(activeItem)) {
                     dirty = true;
                     saveNowBtn.setDisable(false);
-                    saveStateLabel.setText("Save failed");
-                    publishStatus("Failed saving note: " + ex.getMessage());
-                });
+                }
+                saveStateLabel.setText("Save failed");
+                publishStatus("Failed saving note: " + unwrapCompletionError(err).getMessage());
+                return;
             }
-        });
+            if (!dirty && itemToSave.equals(activeItem)) {
+                saveStateLabel.setText("Saved");
+            }
+            publishStatus("Saved " + itemToSave.getRelativeDisplayPath());
+        }));
     }
 
     @Override
@@ -396,21 +456,56 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
 
     @Override
     public void flushPendingEdits() {
+        flushPendingEditsAsync();
+    }
+
+    @Override
+    public CompletableFuture<Void> flushPendingEditsAsync() {
         autosaveTimer.stop();
-        if (!dirty || activeItem == null) {
-            return;
-        }
-        CourseItem target = activeItem;
-        String content = editor.getText();
-        try {
-            courseManager.saveItem(target, content);
+        if (dirty && activeItem != null) {
+            CourseItem target = activeItem;
+            String content = editor.getText();
             dirty = false;
             saveNowBtn.setDisable(true);
-            saveStateLabel.setText("Saved");
-        } catch (IOException ex) {
-            saveStateLabel.setText("Save failed");
-            publishStatus("Failed saving note: " + ex.getMessage());
+            saveStateLabel.setText("Saving...");
+            CompletableFuture<Void> writeFuture = courseManager.saveItemAsync(target, content);
+            trackPendingSave(writeFuture);
+            writeFuture.whenComplete((v, err) -> Platform.runLater(() -> {
+                if (disposed) {
+                    return;
+                }
+                if (err != null) {
+                    if (target.equals(activeItem)) {
+                        dirty = true;
+                        saveNowBtn.setDisable(false);
+                    }
+                    saveStateLabel.setText("Save failed");
+                    publishStatus("Failed saving note: " + unwrapCompletionError(err).getMessage());
+                } else if (!dirty && target.equals(activeItem)) {
+                    saveStateLabel.setText("Saved");
+                }
+            }));
         }
+        if (pendingSaveFutures.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.allOf(pendingSaveFutures.toArray(new CompletableFuture[0]));
+    }
+
+    private void trackPendingSave(CompletableFuture<Void> future) {
+        if (future == null) {
+            return;
+        }
+        pendingSaveFutures.add(future);
+        future.whenComplete((v, err) -> pendingSaveFutures.remove(future));
+    }
+
+    private static Throwable unwrapCompletionError(Throwable err) {
+        Throwable cur = err;
+        while (cur instanceof CompletionException && cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur;
     }
 
     @Override
@@ -418,6 +513,12 @@ public class NotesWorkspacePane extends BorderPane implements WorkspacePaneConte
         flushPendingEdits();
         itemLoadSeq.incrementAndGet();
         clearNoteEditor();
+    }
+
+    @Override
+    public void shutdown() {
+        disposed = true;
+        releaseResources();
     }
 
     @Override

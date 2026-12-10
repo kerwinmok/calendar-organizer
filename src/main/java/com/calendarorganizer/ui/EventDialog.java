@@ -10,6 +10,7 @@ import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
@@ -20,6 +21,8 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -115,8 +118,9 @@ public class EventDialog {
 
         DialogPane pane = dialog.getDialogPane();
         WindowsTitleBar.styleDialog(dialog, activeTheme);
-        pane.getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
-        pane.setPrefWidth(460);
+        ButtonType saveButtonType = new ButtonType("Save", ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(saveButtonType, ButtonType.CANCEL);
+        pane.setPrefWidth(480);
 
         TextField titleField = new TextField();
         titleField.setPromptText("Event title (e.g. CMPT 210 Lecture)");
@@ -134,14 +138,15 @@ public class EventDialog {
         ComboBox<EventColor> colorBox = createColorComboBox(EventColor.values(), initialColor);
 
         DatePicker datePicker = new DatePicker();
+        datePicker.setMaxWidth(Double.MAX_VALUE);
         TextField startField = new TextField();
         startField.setPromptText("HH:mm (e.g. 09:00)");
         TextField endField = new TextField();
         endField.setPromptText("HH:mm (e.g. 10:30)");
 
         CheckBox repeatWeeklyCheck = new CheckBox("Repeat weekly");
-        Map<DayOfWeek, CheckBox> dayChecks = new EnumMap<>(DayOfWeek.class);
-        HBox daysRow = buildDaysRow(dayChecks);
+        Map<DayOfWeek, ToggleButton> dayChips = new EnumMap<>(DayOfWeek.class);
+        HBox daysRow = buildDaysRow(dayChips);
         daysRow.setVisible(false);
         daysRow.setManaged(false);
         repeatWeeklyCheck.setVisible(existing == null);
@@ -177,10 +182,10 @@ public class EventDialog {
             daysRow.setVisible(isNowSelected);
             daysRow.setManaged(isNowSelected);
             datePicker.setDisable(isNowSelected);
-            if (isNowSelected && collectSelectedDays(dayChecks).isEmpty() && datePicker.getValue() != null) {
-                CheckBox dayCb = dayChecks.get(datePicker.getValue().getDayOfWeek());
-                if (dayCb != null) {
-                    dayCb.setSelected(true);
+            if (isNowSelected && collectSelectedDays(dayChips).isEmpty() && datePicker.getValue() != null) {
+                ToggleButton dayChip = dayChips.get(datePicker.getValue().getDayOfWeek());
+                if (dayChip != null) {
+                    dayChip.setSelected(true);
                 }
             }
             if (pane.getScene() != null && pane.getScene().getWindow() != null) {
@@ -188,43 +193,50 @@ public class EventDialog {
             }
         });
 
-        GridPane grid = new GridPane();
-        grid.setHgap(10);
-        grid.setVgap(8);
-        int row = 0;
-        grid.add(new Label("Title"), 0, row);
-        grid.add(titleField, 1, row++);
+        GridPane detailsGrid = createFormGrid();
+        int dRow = 0;
+        detailsGrid.add(new Label("Title"), 0, dRow);
+        detailsGrid.add(titleField, 1, dRow++);
         if (!calendars.isEmpty()) {
-            grid.add(new Label("Calendar"), 0, row);
-            grid.add(calendarBox, 1, row++);
+            detailsGrid.add(new Label("Calendar"), 0, dRow);
+            detailsGrid.add(calendarBox, 1, dRow++);
         }
-        grid.add(new Label("Color"), 0, row);
-        grid.add(colorBox, 1, row++);
-        grid.add(new Label("Date"), 0, row);
-        grid.add(datePicker, 1, row++);
-        grid.add(new Label("Start (HH:mm)"), 0, row);
-        grid.add(startField, 1, row++);
-        grid.add(new Label("End (HH:mm)"), 0, row);
-        grid.add(endField, 1, row++);
-        if (existing == null) {
-            grid.add(new Label("Recurrence"), 0, row);
-            grid.add(new VBox(6, repeatWeeklyCheck, daysRow), 1, row++);
-        }
-        grid.add(new Label("Description"), 0, row);
-        grid.add(notesArea, 1, row);
+        detailsGrid.add(new Label("Color"), 0, dRow);
+        detailsGrid.add(colorBox, 1, dRow);
         GridPane.setHgrow(titleField, Priority.ALWAYS);
         GridPane.setHgrow(calendarBox, Priority.ALWAYS);
         GridPane.setHgrow(colorBox, Priority.ALWAYS);
-        GridPane.setHgrow(notesArea, Priority.ALWAYS);
+        VBox detailsCard = createSectionCard("DETAILS", detailsGrid);
 
-        VBox content = new VBox(8, grid, errorLabel);
-        content.setPadding(new Insets(10));
+        GridPane scheduleGrid = createFormGrid();
+        int sRow = 0;
+        scheduleGrid.add(new Label("Date"), 0, sRow);
+        scheduleGrid.add(datePicker, 1, sRow++);
+        scheduleGrid.add(new Label("Start (HH:mm)"), 0, sRow);
+        scheduleGrid.add(startField, 1, sRow++);
+        scheduleGrid.add(new Label("End (HH:mm)"), 0, sRow);
+        scheduleGrid.add(endField, 1, sRow++);
+        if (existing == null) {
+            scheduleGrid.add(new Label("Recurrence"), 0, sRow);
+            scheduleGrid.add(new VBox(8, repeatWeeklyCheck, daysRow), 1, sRow);
+        }
+        GridPane.setHgrow(datePicker, Priority.ALWAYS);
+        GridPane.setHgrow(startField, Priority.ALWAYS);
+        GridPane.setHgrow(endField, Priority.ALWAYS);
+        VBox scheduleCard = createSectionCard("SCHEDULE", scheduleGrid);
+
+        VBox notesCard = createSectionCard("NOTES", notesArea);
+
+        VBox content = new VBox(12, detailsCard, scheduleCard, notesCard, errorLabel);
+        content.setPadding(new Insets(14, 16, 8, 16));
         pane.setContent(content);
 
         final long fallbackCalId = initialCalId;
         final EventDialogResult[] builtHolder = new EventDialogResult[1];
-        Button okBtn = (Button) pane.lookupButton(ButtonType.OK);
-        okBtn.addEventFilter(ActionEvent.ACTION, ev -> {
+        Button saveBtn = (Button) pane.lookupButton(saveButtonType);
+        saveBtn.getStyleClass().add("lc-btn-primary");
+        saveBtn.setDefaultButton(true);
+        saveBtn.addEventFilter(ActionEvent.ACTION, ev -> {
             try {
                 long chosenCalId = resolveCalendarId(calendarBox, fallbackCalId);
                 EventColor chosenColor = colorBox.getValue();
@@ -240,7 +252,7 @@ public class EventDialog {
                     RecurringRule rule = EventFormValidator.buildRecurringRule(
                             null,
                             titleField.getText(),
-                            collectSelectedDays(dayChecks),
+                            collectSelectedDays(dayChips),
                             startField.getText(),
                             endField.getText(),
                             preservedCat,
@@ -272,13 +284,17 @@ public class EventDialog {
         });
 
         dialog.setResultConverter(btn -> {
-            if (btn == ButtonType.OK) {
+            if (btn == saveButtonType) {
                 return builtHolder[0];
             }
             return null;
         });
 
-        return dialog.showAndWait();
+        try {
+            return dialog.showAndWait();
+        } finally {
+            restoreOwnerFocus(owner);
+        }
     }
 
     public static Optional<RecurringRule> showRecurringRuleDialog(Window owner,
@@ -298,8 +314,9 @@ public class EventDialog {
 
         DialogPane pane = dialog.getDialogPane();
         WindowsTitleBar.styleDialog(dialog, activeTheme);
-        pane.getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
-        pane.setPrefWidth(460);
+        ButtonType saveButtonType = new ButtonType("Save", ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(saveButtonType, ButtonType.CANCEL);
+        pane.setPrefWidth(480);
 
         TextField titleField = new TextField(existing.getTitle());
         ComboBox<CalendarLayer> calendarBox = createCalendarComboBox(calendars, existing.getCalendarId());
@@ -311,9 +328,9 @@ public class EventDialog {
         notesArea.setWrapText(true);
         notesArea.setPromptText("Description, location, links, or notes...");
 
-        Map<DayOfWeek, CheckBox> dayChecks = new EnumMap<>(DayOfWeek.class);
-        HBox daysRow = buildDaysRow(dayChecks);
-        for (Map.Entry<DayOfWeek, CheckBox> entry : dayChecks.entrySet()) {
+        Map<DayOfWeek, ToggleButton> dayChips = new EnumMap<>(DayOfWeek.class);
+        HBox daysRow = buildDaysRow(dayChips);
+        for (Map.Entry<DayOfWeek, ToggleButton> entry : dayChips.entrySet()) {
             entry.getValue().setSelected(existing.getDaysOfWeek().contains(entry.getKey()));
         }
 
@@ -326,38 +343,43 @@ public class EventDialog {
             titleField.selectAll();
         });
 
-        GridPane grid = new GridPane();
-        grid.setHgap(10);
-        grid.setVgap(8);
-        int row = 0;
-        grid.add(new Label("Title"), 0, row);
-        grid.add(titleField, 1, row++);
+        GridPane detailsGrid = createFormGrid();
+        int dRow = 0;
+        detailsGrid.add(new Label("Title"), 0, dRow);
+        detailsGrid.add(titleField, 1, dRow++);
         if (!calendars.isEmpty()) {
-            grid.add(new Label("Calendar"), 0, row);
-            grid.add(calendarBox, 1, row++);
+            detailsGrid.add(new Label("Calendar"), 0, dRow);
+            detailsGrid.add(calendarBox, 1, dRow++);
         }
-        grid.add(new Label("Color"), 0, row);
-        grid.add(colorBox, 1, row++);
-        grid.add(new Label("Days"), 0, row);
-        grid.add(daysRow, 1, row++);
-        grid.add(new Label("Start (HH:mm)"), 0, row);
-        grid.add(startField, 1, row++);
-        grid.add(new Label("End (HH:mm)"), 0, row);
-        grid.add(endField, 1, row++);
-        grid.add(new Label("Description"), 0, row);
-        grid.add(notesArea, 1, row);
+        detailsGrid.add(new Label("Color"), 0, dRow);
+        detailsGrid.add(colorBox, 1, dRow);
         GridPane.setHgrow(titleField, Priority.ALWAYS);
         GridPane.setHgrow(calendarBox, Priority.ALWAYS);
         GridPane.setHgrow(colorBox, Priority.ALWAYS);
-        GridPane.setHgrow(notesArea, Priority.ALWAYS);
+        VBox detailsCard = createSectionCard("DETAILS", detailsGrid);
 
-        VBox content = new VBox(8, grid, errorLabel);
-        content.setPadding(new Insets(10));
+        GridPane scheduleGrid = createFormGrid();
+        scheduleGrid.add(new Label("Days"), 0, 0);
+        scheduleGrid.add(daysRow, 1, 0);
+        scheduleGrid.add(new Label("Start (HH:mm)"), 0, 1);
+        scheduleGrid.add(startField, 1, 1);
+        scheduleGrid.add(new Label("End (HH:mm)"), 0, 2);
+        scheduleGrid.add(endField, 1, 2);
+        GridPane.setHgrow(startField, Priority.ALWAYS);
+        GridPane.setHgrow(endField, Priority.ALWAYS);
+        VBox scheduleCard = createSectionCard("SCHEDULE", scheduleGrid);
+
+        VBox notesCard = createSectionCard("NOTES", notesArea);
+
+        VBox content = new VBox(12, detailsCard, scheduleCard, notesCard, errorLabel);
+        content.setPadding(new Insets(14, 16, 8, 16));
         pane.setContent(content);
 
         final RecurringRule[] builtHolder = new RecurringRule[1];
-        Button okBtn = (Button) pane.lookupButton(ButtonType.OK);
-        okBtn.addEventFilter(ActionEvent.ACTION, ev -> {
+        Button saveBtn = (Button) pane.lookupButton(saveButtonType);
+        saveBtn.getStyleClass().add("lc-btn-primary");
+        saveBtn.setDefaultButton(true);
+        saveBtn.addEventFilter(ActionEvent.ACTION, ev -> {
             try {
                 long chosenCalId = resolveCalendarId(calendarBox, existing.getCalendarId());
                 EventColor chosenColor = colorBox.getValue();
@@ -367,7 +389,7 @@ public class EventDialog {
                 builtHolder[0] = EventFormValidator.buildRecurringRule(
                         existing,
                         titleField.getText(),
-                        collectSelectedDays(dayChecks),
+                        collectSelectedDays(dayChips),
                         startField.getText(),
                         endField.getText(),
                         existing.getCategory(),
@@ -384,13 +406,17 @@ public class EventDialog {
         });
 
         dialog.setResultConverter(btn -> {
-            if (btn == ButtonType.OK) {
+            if (btn == saveButtonType) {
                 return builtHolder[0];
             }
             return null;
         });
 
-        return dialog.showAndWait();
+        try {
+            return dialog.showAndWait();
+        } finally {
+            restoreOwnerFocus(owner);
+        }
     }
 
     public static Optional<CalendarLayer> showCalendarLayerDialog(Window owner,
@@ -408,8 +434,9 @@ public class EventDialog {
 
         DialogPane pane = dialog.getDialogPane();
         WindowsTitleBar.styleDialog(dialog, activeTheme);
-        pane.getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
-        pane.setPrefWidth(380);
+        ButtonType saveButtonType = new ButtonType("Save", ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(saveButtonType, ButtonType.CANCEL);
+        pane.setPrefWidth(400);
 
         TextField nameField = new TextField();
         nameField.setPromptText("Calendar name (e.g. Work, School, Personal)");
@@ -430,9 +457,7 @@ public class EventDialog {
         errorLabel.getStyleClass().add("caution-label");
         errorLabel.setWrapText(true);
 
-        GridPane grid = new GridPane();
-        grid.setHgap(10);
-        grid.setVgap(8);
+        GridPane grid = createFormGrid();
         grid.add(new Label("Name"), 0, 0);
         grid.add(nameField, 1, 0);
         grid.add(new Label("Color"), 0, 1);
@@ -440,13 +465,15 @@ public class EventDialog {
         GridPane.setHgrow(nameField, Priority.ALWAYS);
         GridPane.setHgrow(colorBox, Priority.ALWAYS);
 
-        VBox content = new VBox(8, grid, errorLabel);
-        content.setPadding(new Insets(10));
+        VBox content = new VBox(10, createSectionCard("CALENDAR", grid), errorLabel);
+        content.setPadding(new Insets(14, 16, 8, 16));
         pane.setContent(content);
 
         final CalendarLayer[] holder = new CalendarLayer[1];
-        Button okBtn = (Button) pane.lookupButton(ButtonType.OK);
-        okBtn.addEventFilter(ActionEvent.ACTION, ev -> {
+        Button saveBtn = (Button) pane.lookupButton(saveButtonType);
+        saveBtn.getStyleClass().add("lc-btn-primary");
+        saveBtn.setDefaultButton(true);
+        saveBtn.addEventFilter(ActionEvent.ACTION, ev -> {
             try {
                 String rawName = nameField.getText();
                 if (rawName == null || rawName.isBlank()) {
@@ -470,21 +497,59 @@ public class EventDialog {
         });
 
         dialog.setResultConverter(btn -> {
-            if (btn == ButtonType.OK) {
+            if (btn == saveButtonType) {
                 return holder[0];
             }
             return null;
         });
 
-        return dialog.showAndWait();
+        try {
+            return dialog.showAndWait();
+        } finally {
+            restoreOwnerFocus(owner);
+        }
     }
 
-    private static HBox buildDaysRow(Map<DayOfWeek, CheckBox> dayChecks) {
+    private static GridPane createFormGrid() {
+        GridPane grid = new GridPane();
+        grid.setHgap(12);
+        grid.setVgap(9);
+        ColumnConstraints labelCol = new ColumnConstraints();
+        labelCol.setMinWidth(96);
+        ColumnConstraints fieldCol = new ColumnConstraints();
+        fieldCol.setHgrow(Priority.ALWAYS);
+        grid.getColumnConstraints().addAll(labelCol, fieldCol);
+        return grid;
+    }
+
+    private static VBox createSectionCard(String title, javafx.scene.Node body) {
+        Label heading = new Label(title);
+        heading.getStyleClass().add("lc-form-section-title");
+        VBox card = new VBox(8, heading, body);
+        card.getStyleClass().addAll("lc-dialog-card", "lc-form-card");
+        return card;
+    }
+
+    private static void restoreOwnerFocus(Window owner) {
+        if (owner != null) {
+            Platform.runLater(() -> {
+                if (owner.isShowing()) {
+                    owner.requestFocus();
+                }
+            });
+        }
+    }
+
+    private static HBox buildDaysRow(Map<DayOfWeek, ToggleButton> dayChips) {
         HBox daysRow = new HBox(6);
+        daysRow.setAlignment(Pos.CENTER_LEFT);
         for (DayOfWeek day : DayOfWeek.values()) {
-            CheckBox cb = new CheckBox(day.name().substring(0, 3));
-            dayChecks.put(day, cb);
-            daysRow.getChildren().add(cb);
+            String shortLabel = day.name().substring(0, 1);
+            ToggleButton chip = new ToggleButton(shortLabel);
+            chip.getStyleClass().add("lc-day-chip");
+            chip.setAccessibleText(day.name().substring(0, 3));
+            dayChips.put(day, chip);
+            daysRow.getChildren().add(chip);
         }
         return daysRow;
     }
@@ -534,9 +599,9 @@ public class EventDialog {
         return 1L;
     }
 
-    private static Set<DayOfWeek> collectSelectedDays(Map<DayOfWeek, CheckBox> dayChecks) {
+    private static Set<DayOfWeek> collectSelectedDays(Map<DayOfWeek, ToggleButton> dayChips) {
         Set<DayOfWeek> days = EnumSet.noneOf(DayOfWeek.class);
-        for (Map.Entry<DayOfWeek, CheckBox> entry : dayChecks.entrySet()) {
+        for (Map.Entry<DayOfWeek, ToggleButton> entry : dayChips.entrySet()) {
             if (entry.getValue().isSelected()) {
                 days.add(entry.getKey());
             }
