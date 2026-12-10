@@ -2,6 +2,7 @@ package com.calendarorganizer.ics;
 
 import com.calendarorganizer.model.CalendarEvent;
 import com.calendarorganizer.model.EventCategory;
+import com.calendarorganizer.model.EventColor;
 import com.calendarorganizer.model.EventSource;
 import com.calendarorganizer.model.RecurringRule;
 
@@ -190,7 +191,7 @@ public class IcsParser {
         LocalDateTime end = resolveEndTime(raw, startParsed, warnings, title);
 
         if (raw.rrule != null && !raw.rrule.isBlank()) {
-            RecurringRule rule = tryBuildWeeklyRule(title, start, end, raw.rrule, warnings);
+            RecurringRule rule = tryBuildWeeklyRule(title, start, end, raw.rrule, raw.description, warnings);
             if (rule != null) {
                 rules.add(rule);
                 return;
@@ -242,6 +243,7 @@ public class IcsParser {
                                              LocalDateTime start,
                                              LocalDateTime end,
                                              String rruleStr,
+                                             String description,
                                              List<String> warnings) {
         Map<String, String> tokens = parseRruleTokens(rruleStr);
         String freq = tokens.get("FREQ");
@@ -282,7 +284,10 @@ public class IcsParser {
                 end.toLocalTime(),
                 EventCategory.IMPORTED,
                 start.toLocalDate(),
-                untilDate
+                untilDate,
+                1L,
+                EventColor.DEFAULT,
+                description
         );
     }
 

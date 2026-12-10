@@ -90,6 +90,18 @@ public final class WindowsThemeDetector implements AutoCloseable {
         return darkMode;
     }
 
+    public boolean refreshDarkMode() {
+        boolean next = isSystemDarkMode(this.subkey, this.valueName);
+        this.darkMode = next;
+        return next;
+    }
+
+    boolean isRunning() {
+        synchronized (lock) {
+            return started && watcherThread != null && watcherThread.isAlive();
+        }
+    }
+
     public void start() {
         if (!isWindows()) {
             return;
@@ -104,14 +116,24 @@ public final class WindowsThemeDetector implements AutoCloseable {
             }
             this.stopEvent = createdStop;
             this.started = true;
-            Thread thread = new Thread(this::watchLoop, "windows-theme-watcher");
+            Thread thread = new Thread(() -> watchLoop(createdStop), "windows-theme-watcher");
             thread.setDaemon(true);
             this.watcherThread = thread;
             thread.start();
         }
     }
 
-    private void watchLoop() {
+    public void stop() {
+        stopInternal(false);
+    }
+
+    private boolean isLoopActive(Pointer localStop) {
+        synchronized (lock) {
+            return !closed && started && stopEvent == localStop;
+        }
+    }
+
+    private void watchLoop(Pointer localStop) {
         Pointer hKey = null;
         Pointer regEvent = null;
         try {
@@ -130,16 +152,12 @@ public final class WindowsThemeDetector implements AutoCloseable {
 
             syncAndNotify(hKey);
 
-            Pointer localStop;
-            synchronized (lock) {
-                if (closed) {
-                    return;
-                }
-                localStop = stopEvent;
+            if (!isLoopActive(localStop)) {
+                return;
             }
             Pointer[] handles = new Pointer[]{localStop, regEvent};
 
-            while (!closed) {
+            while (isLoopActive(localStop)) {
                 Kernel32Holder.INSTANCE.ResetEvent(regEvent);
                 int notifyRc = Advapi32Holder.INSTANCE.RegNotifyChangeKeyValue(
                         hKey,
@@ -161,7 +179,9 @@ public final class WindowsThemeDetector implements AutoCloseable {
                     break;
                 }
                 if (waitRc == WAIT_OBJECT_0 + 1) {
-                    syncAndNotify(hKey);
+                    if (isLoopActive(localStop)) {
+                        syncAndNotify(hKey);
+                    }
                 } else {
                     break;
                 }
@@ -180,14 +200,18 @@ public final class WindowsThemeDetector implements AutoCloseable {
                 } catch (Throwable ignored) {
                 }
             }
-            Pointer handleToClose;
             synchronized (lock) {
-                handleToClose = stopEvent;
-                stopEvent = null;
+                if (stopEvent == localStop) {
+                    stopEvent = null;
+                }
+                if (watcherThread == Thread.currentThread()) {
+                    watcherThread = null;
+                    started = false;
+                }
             }
-            if (handleToClose != null) {
+            if (localStop != null) {
                 try {
-                    Kernel32Holder.INSTANCE.CloseHandle(handleToClose);
+                    Kernel32Holder.INSTANCE.CloseHandle(localStop);
                 } catch (Throwable ignored) {
                 }
             }
@@ -202,7 +226,11 @@ public final class WindowsThemeDetector implements AutoCloseable {
         boolean nextDark = queried;
         if (nextDark != darkMode) {
             darkMode = nextDark;
-            if (onSystemDarkChanged != null && !closed) {
+            boolean canNotify;
+            synchronized (lock) {
+                canNotify = !closed && started;
+            }
+            if (onSystemDarkChanged != null && canNotify) {
                 try {
                     onSystemDarkChanged.accept(nextDark);
                 } catch (Throwable ignored) {
@@ -227,12 +255,22 @@ public final class WindowsThemeDetector implements AutoCloseable {
 
     @Override
     public void close() {
+        stopInternal(true);
+    }
+
+    private void stopInternal(boolean markClosed) {
         Thread toJoin;
         synchronized (lock) {
-            if (closed) {
+            if (markClosed) {
+                if (closed && !started && watcherThread == null) {
+                    return;
+                }
+                closed = true;
+            }
+            if (!started && watcherThread == null) {
                 return;
             }
-            closed = true;
+            started = false;
             if (stopEvent != null) {
                 try {
                     Kernel32Holder.INSTANCE.SetEvent(stopEvent);
@@ -240,6 +278,7 @@ public final class WindowsThemeDetector implements AutoCloseable {
                 }
             }
             toJoin = watcherThread;
+            watcherThread = null;
         }
         if (toJoin != null && toJoin != Thread.currentThread()) {
             try {

@@ -1,6 +1,9 @@
 package com.calendarorganizer.course;
 
+import com.calendarorganizer.service.AppExecutors;
+
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,6 +14,11 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
@@ -18,6 +26,7 @@ public class CourseManager {
 
     private final Path coursesRoot;
     private final AtomicLong lastImportStamp = new AtomicLong(0L);
+    private final ConcurrentHashMap<Path, CompletableFuture<Void>> pendingFileChains = new ConcurrentHashMap<>();
 
     public CourseManager(Path coursesRoot) {
         this.coursesRoot = coursesRoot.toAbsolutePath().normalize();
@@ -202,6 +211,166 @@ public class CourseManager {
             throw new IllegalArgumentException("Item path outside courses root");
         }
         Files.deleteIfExists(target);
+    }
+
+    public CompletableFuture<List<Course>> listCoursesAsync() {
+        return supplyIoAsync(this::listCourses);
+    }
+
+    public CompletableFuture<Course> createCourseAsync(String rawName) {
+        return supplyIoAsync(() -> createCourse(rawName));
+    }
+
+    public CompletableFuture<Void> deleteCourseAsync(Course course) {
+        if (course == null || course.getDirectory() == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        Path target = course.getDirectory().toAbsolutePath().normalize();
+        if (!target.startsWith(coursesRoot) || target.equals(coursesRoot)) {
+            CompletableFuture<Void> failed = new CompletableFuture<>();
+            failed.completeExceptionally(new IllegalArgumentException("Course path outside courses root"));
+            return failed;
+        }
+        List<CompletableFuture<Void>> pending = new ArrayList<>();
+        for (var entry : pendingFileChains.entrySet()) {
+            if (entry.getKey().startsWith(target)) {
+                pending.add(entry.getValue().exceptionally(ex -> null));
+            }
+        }
+        CompletableFuture<Void> drained = pending.isEmpty()
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]));
+        return drained.thenRunAsync(() -> {
+            List<CompletableFuture<Void>> extra = new ArrayList<>();
+            for (var entry : pendingFileChains.entrySet()) {
+                if (entry.getKey().startsWith(target)) {
+                    extra.add(entry.getValue().exceptionally(ex -> null));
+                }
+            }
+            if (!extra.isEmpty()) {
+                CompletableFuture.allOf(extra.toArray(new CompletableFuture[0])).join();
+            }
+            try {
+                deleteCourse(course);
+            } catch (IOException ex) {
+                throw new UncheckedIOException(ex);
+            }
+        }, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<List<CourseItem>> listItemsAsync(Course course,
+                                                              CourseSection section,
+                                                              CourseSortOrder sortOrder) {
+        return supplyIoAsync(() -> listItems(course, section, sortOrder));
+    }
+
+    public CompletableFuture<CourseItem> createItemAsync(Course course,
+                                                         CourseSection section,
+                                                         String rawTitle,
+                                                         String initialContent) {
+        return supplyIoAsync(() -> createItem(course, section, rawTitle, initialContent));
+    }
+
+    public CompletableFuture<String> readItemAsync(CourseItem item) {
+        Path key = normalizeItemPath(item);
+        return enqueuePathAsync(key, () -> readItem(item));
+    }
+
+    public CompletableFuture<Void> saveItemAsync(CourseItem item, String content) {
+        Path key = normalizeItemPath(item);
+        return enqueuePathAsync(key, () -> {
+            saveItem(item, content);
+            return null;
+        });
+    }
+
+    public CompletableFuture<Void> deleteItemAsync(CourseItem item) {
+        Path key = normalizeItemPath(item);
+        return enqueuePathAsync(key, () -> {
+            deleteItem(item);
+            return null;
+        });
+    }
+
+    public void awaitPendingWrites(long timeout, TimeUnit unit) {
+        if (pendingFileChains.isEmpty()) {
+            return;
+        }
+        List<CompletableFuture<Void>> pending = new ArrayList<>();
+        for (CompletableFuture<Void> future : pendingFileChains.values()) {
+            if (future != null && !future.isDone()) {
+                pending.add(future.exceptionally(ex -> null));
+            }
+        }
+        if (!pending.isEmpty()) {
+            try {
+                CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
+                        .get(timeout, unit);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public CompletableFuture<CourseItem> importExternalFileAsync(Course course,
+                                                                 CourseSection section,
+                                                                 Path sourceFile) {
+        return supplyIoAsync(() -> importExternalFile(course, section, sourceFile));
+    }
+
+    private Path normalizeItemPath(CourseItem item) {
+        if (item == null || item.getFilePath() == null) {
+            return coursesRoot;
+        }
+        return item.getFilePath().toAbsolutePath().normalize();
+    }
+
+    private <T> CompletableFuture<T> supplyIoAsync(Callable<T> task) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return task.call();
+            } catch (IOException ex) {
+                throw new UncheckedIOException(ex);
+            } catch (RuntimeException ex) {
+                throw ex;
+            } catch (Exception ex) {
+                throw new IllegalStateException(ex);
+            }
+        }, AppExecutors.ioExecutor());
+    }
+
+    private <T> CompletableFuture<T> enqueuePathAsync(Path normalizedPath, Callable<T> task) {
+        return enqueuePathAsync(normalizedPath, task, AppExecutors.ioExecutor());
+    }
+
+    <T> CompletableFuture<T> enqueuePathAsync(Path normalizedPath, Callable<T> task, Executor executor) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        try {
+            pendingFileChains.compute(normalizedPath, (path, prev) -> {
+                CompletableFuture<Void> base = prev == null ? CompletableFuture.completedFuture(null) : prev;
+                CompletableFuture<Void> next = base.handleAsync((ignored, err) -> {
+                    try {
+                        result.complete(task.call());
+                    } catch (IOException ex) {
+                        result.completeExceptionally(new UncheckedIOException(ex));
+                    } catch (Throwable ex) {
+                        result.completeExceptionally(ex);
+                    }
+                    return null;
+                }, executor);
+                next.whenComplete((v, err) -> {
+                    if (err != null) {
+                        result.completeExceptionally(err);
+                    }
+                    pendingFileChains.remove(path, next);
+                });
+                return next;
+            });
+        } catch (Throwable rejected) {
+            result.completeExceptionally(rejected);
+        }
+        return result;
     }
 
     public String normalizeCourseFolderName(String rawName) {

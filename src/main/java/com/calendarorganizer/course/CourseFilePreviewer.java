@@ -20,6 +20,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -59,6 +61,10 @@ public class CourseFilePreviewer {
     private static final Pattern SLIDE_ENTRY_PATTERN = Pattern.compile("^ppt/slides/slide(\\d+)\\.xml$");
 
     private final PdfRenderService pdfRenderService;
+    private final ThreadLocal<ActivePdfCallContext> activePdfCallContext = new ThreadLocal<>();
+
+    private record ActivePdfCallContext(long expectedGeneration, BooleanSupplier cancelled) {
+    }
 
     public CourseFilePreviewer() {
         this(new PdfRenderService());
@@ -114,41 +120,13 @@ public class CourseFilePreviewer {
     }
 
     public PptxPreview extractPptx(Path pptxPath) throws IOException {
-        List<SlideEntry> slideEntries = new ArrayList<>();
         try (ZipFile zip = new ZipFile(pptxPath.toFile(), StandardCharsets.UTF_8)) {
-            var entries = zip.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                Matcher matcher = SLIDE_ENTRY_PATTERN.matcher(entry.getName());
-                if (matcher.matches()) {
-                    slideEntries.add(new SlideEntry(Integer.parseInt(matcher.group(1)), entry));
-                }
-            }
-            slideEntries.sort(Comparator.comparingInt(s -> s.number));
+            List<SlideEntry> slideEntries = listSlideEntries(zip);
 
             List<String> slideTexts = new ArrayList<>();
             int total = slideEntries.size();
             for (int i = 0; i < total; i++) {
-                SlideEntry slideEntry = slideEntries.get(i);
-                String body = readXmlParagraphs(zip, slideEntry.entry);
-                if (body.isBlank()) {
-                    body = "[No text on this slide]";
-                }
-                StringBuilder slideText = new StringBuilder();
-                slideText.append("Slide ").append(i + 1).append(" of ").append(total).append("\n\n");
-                slideText.append(body);
-
-                String notesPath = findNotesPathForSlide(zip, slideEntry.number);
-                if (notesPath != null) {
-                    ZipEntry notesEntry = zip.getEntry(notesPath);
-                    if (notesEntry != null) {
-                        String notes = readXmlParagraphs(zip, notesEntry);
-                        if (!notes.isBlank()) {
-                            slideText.append("\n\n--- Notes ---\n").append(notes);
-                        }
-                    }
-                }
-                slideTexts.add(slideText.toString());
+                slideTexts.add(formatSlideText(zip, slideEntries, i));
             }
 
             if (slideTexts.isEmpty()) {
@@ -157,6 +135,76 @@ public class CourseFilePreviewer {
             byte[] thumbnail = readOptionalThumbnail(zip);
             return new PptxPreview(slideTexts, thumbnail);
         }
+    }
+
+    public int countPptxSlides(Path pptxPath) throws IOException {
+        try (ZipFile zip = new ZipFile(pptxPath.toFile(), StandardCharsets.UTF_8)) {
+            return Math.max(1, listSlideEntries(zip).size());
+        }
+    }
+
+    public String extractPptxSlide(Path pptxPath, int slideIndex) throws IOException {
+        try (ZipFile zip = new ZipFile(pptxPath.toFile(), StandardCharsets.UTF_8)) {
+            List<SlideEntry> slideEntries = listSlideEntries(zip);
+            if (slideEntries.isEmpty()) {
+                if (slideIndex != 0) {
+                    throw new IllegalArgumentException(
+                            "Slide index " + slideIndex + " out of range for empty presentation"
+                    );
+                }
+                return "Slide 1 of 1\n\n[No readable slides found in presentation]";
+            }
+            if (slideIndex < 0 || slideIndex >= slideEntries.size()) {
+                throw new IllegalArgumentException(
+                        "Slide index " + slideIndex + " out of range for " + slideEntries.size() + " slide(s)"
+                );
+            }
+            return formatSlideText(zip, slideEntries, slideIndex);
+        }
+    }
+
+    public byte[] readPptxThumbnail(Path pptxPath) throws IOException {
+        try (ZipFile zip = new ZipFile(pptxPath.toFile(), StandardCharsets.UTF_8)) {
+            return readOptionalThumbnail(zip);
+        }
+    }
+
+    private List<SlideEntry> listSlideEntries(ZipFile zip) {
+        List<SlideEntry> slideEntries = new ArrayList<>();
+        var entries = zip.entries();
+        while (entries.hasMoreElements()) {
+            ZipEntry entry = entries.nextElement();
+            Matcher matcher = SLIDE_ENTRY_PATTERN.matcher(entry.getName());
+            if (matcher.matches()) {
+                slideEntries.add(new SlideEntry(Integer.parseInt(matcher.group(1)), entry));
+            }
+        }
+        slideEntries.sort(Comparator.comparingInt(s -> s.number));
+        return slideEntries;
+    }
+
+    private String formatSlideText(ZipFile zip, List<SlideEntry> slideEntries, int index) throws IOException {
+        int total = slideEntries.size();
+        SlideEntry slideEntry = slideEntries.get(index);
+        String body = readXmlParagraphs(zip, slideEntry.entry);
+        if (body.isBlank()) {
+            body = "[No text on this slide]";
+        }
+        StringBuilder slideText = new StringBuilder();
+        slideText.append("Slide ").append(index + 1).append(" of ").append(total).append("\n\n");
+        slideText.append(body);
+
+        String notesPath = findNotesPathForSlide(zip, slideEntry.number);
+        if (notesPath != null) {
+            ZipEntry notesEntry = zip.getEntry(notesPath);
+            if (notesEntry != null) {
+                String notes = readXmlParagraphs(zip, notesEntry);
+                if (!notes.isBlank()) {
+                    slideText.append("\n\n--- Notes ---\n").append(notes);
+                }
+            }
+        }
+        return slideText.toString();
     }
 
     public String extractTextPreview(Path filePath) throws IOException {
@@ -168,7 +216,30 @@ public class CourseFilePreviewer {
     }
 
     public PdfRenderService.PdfMetadata inspectPdf(Path pdfPath) throws IOException {
+        ActivePdfCallContext ctx = activePdfCallContext.get();
+        if (ctx != null) {
+            return pdfRenderService.inspectPdf(pdfPath, ctx.expectedGeneration(), ctx.cancelled());
+        }
         return pdfRenderService.inspectPdf(pdfPath);
+    }
+
+    public PdfRenderService.PdfMetadata inspectPdf(Path pdfPath,
+                                                   long expectedGeneration,
+                                                   BooleanSupplier cancelled) throws IOException {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return null;
+        }
+        ActivePdfCallContext prev = activePdfCallContext.get();
+        activePdfCallContext.set(new ActivePdfCallContext(expectedGeneration, cancelled));
+        try {
+            return inspectPdf(pdfPath);
+        } finally {
+            if (prev != null) {
+                activePdfCallContext.set(prev);
+            } else {
+                activePdfCallContext.remove();
+            }
+        }
     }
 
     public BufferedImage renderPdfPageImage(Path pdfPath, int pageIndex, int targetWidthPx) throws IOException {
@@ -176,7 +247,38 @@ public class CourseFilePreviewer {
     }
 
     public WritableImage renderPdfPageFxImage(Path pdfPath, int pageIndex, int targetWidthPx) throws IOException {
+        ActivePdfCallContext ctx = activePdfCallContext.get();
+        if (ctx != null) {
+            return pdfRenderService.renderPageFxImage(
+                    pdfPath,
+                    pageIndex,
+                    targetWidthPx,
+                    ctx.expectedGeneration(),
+                    ctx.cancelled()
+            );
+        }
         return pdfRenderService.renderPageFxImage(pdfPath, pageIndex, targetWidthPx);
+    }
+
+    public WritableImage renderPdfPageFxImage(Path pdfPath,
+                                              int pageIndex,
+                                              int targetWidthPx,
+                                              long expectedGeneration,
+                                              BooleanSupplier cancelled) throws IOException {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return null;
+        }
+        ActivePdfCallContext prev = activePdfCallContext.get();
+        activePdfCallContext.set(new ActivePdfCallContext(expectedGeneration, cancelled));
+        try {
+            return renderPdfPageFxImage(pdfPath, pageIndex, targetWidthPx);
+        } finally {
+            if (prev != null) {
+                activePdfCallContext.set(prev);
+            } else {
+                activePdfCallContext.remove();
+            }
+        }
     }
 
     public WritableImage getCachedPdfPageFxImage(Path pdfPath, int pageIndex, int targetWidthPx) {
@@ -202,8 +304,11 @@ public class CourseFilePreviewer {
     }
 
     public void clearPdfMemory() {
-        pdfRenderService.clearCache();
-        pdfRenderService.closeAllDocuments();
+        pdfRenderService.invalidateAndClearAsync();
+    }
+
+    public CompletableFuture<Void> clearPdfMemoryAsync() {
+        return pdfRenderService.invalidateAndClearAsync();
     }
 
     public void cleanupAllPdfCaches() {

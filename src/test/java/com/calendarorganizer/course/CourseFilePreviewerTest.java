@@ -12,14 +12,20 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CourseFilePreviewerTest {
@@ -157,6 +163,146 @@ class CourseFilePreviewerTest {
 
         WritableImage closest = previewer.getClosestCachedPdfPageFxImage(pdf, mtime, 0, 768);
         assertSame(rendered, closest);
+    }
+
+    @Test
+    void countsAndExtractsSinglePptxSlideLazilyWithNotes(@TempDir Path tempDir) throws IOException {
+        Path pptx = tempDir.resolve("lazy-lecture.pptx");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(pptx), StandardCharsets.UTF_8)) {
+            writeEntry(zos, "ppt/slides/slide10.xml", slideXml("Slide Ten Conclusion"));
+            writeEntry(zos, "ppt/slides/slide2.xml", slideXml("Slide Two Topic"));
+            writeEntry(zos, "ppt/slides/slide1.xml", slideXml("Slide One Intro"));
+            writeEntry(zos, "ppt/slides/_rels/slide2.xml.rels",
+                    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                            + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide2.xml\"/>"
+                            + "</Relationships>");
+            writeEntry(zos, "ppt/notesSlides/notesSlide2.xml", slideXml("Remember exam question"));
+        }
+
+        assertEquals(3, previewer.countPptxSlides(pptx));
+        String slide0 = previewer.extractPptxSlide(pptx, 0);
+        String slide1 = previewer.extractPptxSlide(pptx, 1);
+        String slide2 = previewer.extractPptxSlide(pptx, 2);
+
+        assertTrue(slide0.contains("Slide 1 of 3"));
+        assertTrue(slide0.contains("Slide One Intro"));
+        assertTrue(slide1.contains("Slide Two Topic"));
+        assertTrue(slide1.contains("Remember exam question"));
+        assertTrue(slide2.contains("Slide Ten Conclusion"));
+        assertThrows(IllegalArgumentException.class, () -> previewer.extractPptxSlide(pptx, -1));
+        assertThrows(IllegalArgumentException.class, () -> previewer.extractPptxSlide(pptx, 3));
+    }
+
+    @Test
+    void extractsEmptyPptxPlaceholderAtZeroAndRejectsOutOfBoundsSlideIndex(@TempDir Path tempDir) throws IOException {
+        Path emptyPptx = tempDir.resolve("empty.pptx");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(emptyPptx), StandardCharsets.UTF_8)) {
+            writeEntry(zos, "[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+        }
+
+        assertEquals(1, previewer.countPptxSlides(emptyPptx));
+        assertEquals("Slide 1 of 1\n\n[No readable slides found in presentation]", previewer.extractPptxSlide(emptyPptx, 0));
+        assertThrows(IllegalArgumentException.class, () -> previewer.extractPptxSlide(emptyPptx, -1));
+        assertThrows(IllegalArgumentException.class, () -> previewer.extractPptxSlide(emptyPptx, 1));
+        assertThrows(IllegalArgumentException.class, () -> previewer.extractPptxSlide(emptyPptx, 99));
+    }
+
+    @Test
+    void clearPdfMemoryIncrementsGenerationClearsMetadataAndPageCacheNonBlocking(@TempDir Path tempDir) throws Exception {
+        Path pdf = createMultiPageSamplePdf(tempDir.resolve("clear-gen.pdf"), 2);
+        PdfRenderService service = previewer.getPdfRenderService();
+        long genBefore = service.getRenderGeneration();
+
+        PdfRenderService.PdfMetadata metaBefore = previewer.inspectPdf(pdf);
+        assertNotNull(previewer.renderPdfPageFxImage(pdf, 0, 500));
+        assertTrue(service.getPageCache().size() > 0);
+        assertTrue(service.getPageCache().currentBytes() > 0L);
+
+        previewer.clearPdfMemoryAsync().get(5, TimeUnit.SECONDS);
+
+        assertTrue(service.getRenderGeneration() > genBefore);
+        assertEquals(0, service.getPageCache().size());
+        assertEquals(0L, service.getPageCache().currentBytes());
+
+        PdfRenderService.PdfMetadata metaAfter = previewer.inspectPdf(pdf);
+        assertNotSame(metaBefore, metaAfter);
+    }
+
+    @Test
+    void subclassOverridesStillExecuteThroughThreadLocalBridgeAndAbortAfterClear(@TempDir Path tempDir) throws Exception {
+        Path pdf = createMultiPageSamplePdf(tempDir.resolve("bridge.pdf"), 2);
+        CountDownLatch inspectEntered = new CountDownLatch(1);
+        CountDownLatch releaseInspect = new CountDownLatch(1);
+        CountDownLatch renderEntered = new CountDownLatch(1);
+        CountDownLatch releaseRender = new CountDownLatch(1);
+        AtomicBoolean inspectOverrideCalled = new AtomicBoolean(false);
+        AtomicBoolean renderOverrideCalled = new AtomicBoolean(false);
+
+        CourseFilePreviewer subclassPreviewer = new CourseFilePreviewer() {
+            @Override
+            public PdfRenderService.PdfMetadata inspectPdf(Path pdfPath) throws IOException {
+                inspectOverrideCalled.set(true);
+                inspectEntered.countDown();
+                try {
+                    releaseInspect.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", ex);
+                }
+                return super.inspectPdf(pdfPath);
+            }
+
+            @Override
+            public WritableImage renderPdfPageFxImage(Path pdfPath, int pageIndex, int targetWidthPx) throws IOException {
+                renderOverrideCalled.set(true);
+                renderEntered.countDown();
+                try {
+                    releaseRender.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", ex);
+                }
+                return super.renderPdfPageFxImage(pdfPath, pageIndex, targetWidthPx);
+            }
+        };
+
+        try {
+            long gen1 = subclassPreviewer.getPdfRenderService().getRenderGeneration();
+            CompletableFuture<PdfRenderService.PdfMetadata> inspectFuture = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return subclassPreviewer.inspectPdf(pdf, gen1, () -> false);
+                } catch (IOException ex) {
+                    throw new RuntimeException(ex);
+                }
+            });
+            assertTrue(inspectEntered.await(5, TimeUnit.SECONDS));
+            subclassPreviewer.clearPdfMemoryAsync().get(5, TimeUnit.SECONDS);
+            releaseInspect.countDown();
+
+            assertNull(inspectFuture.get(5, TimeUnit.SECONDS));
+            assertTrue(inspectOverrideCalled.get());
+            assertEquals(0, subclassPreviewer.getPdfRenderService().getMetadataCacheCount());
+            assertEquals(0, subclassPreviewer.getPdfRenderService().getOpenDocsCount());
+
+            long gen2 = subclassPreviewer.getPdfRenderService().getRenderGeneration();
+            CompletableFuture<WritableImage> renderFuture = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return subclassPreviewer.renderPdfPageFxImage(pdf, 0, 512, gen2, () -> false);
+                } catch (IOException ex) {
+                    throw new RuntimeException(ex);
+                }
+            });
+            assertTrue(renderEntered.await(5, TimeUnit.SECONDS));
+            subclassPreviewer.clearPdfMemoryAsync().get(5, TimeUnit.SECONDS);
+            releaseRender.countDown();
+
+            assertNull(renderFuture.get(5, TimeUnit.SECONDS));
+            assertTrue(renderOverrideCalled.get());
+            assertEquals(0, subclassPreviewer.getPdfRenderService().getPageCache().size());
+            assertEquals(0, subclassPreviewer.getPdfRenderService().getOpenDocsCount());
+        } finally {
+            subclassPreviewer.cleanupAllPdfCaches();
+        }
     }
 
     private Path createMultiPageSamplePdf(Path target, int pageCount) throws IOException {

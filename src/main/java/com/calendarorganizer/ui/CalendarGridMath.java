@@ -92,7 +92,10 @@ public final class CalendarGridMath {
         if (m2 - m1 < MIN_DURATION_MINUTES) {
             m2 = Math.min(MAX_DAY_MINUTE, m1 + 30);
             if (m2 - m1 < MIN_DURATION_MINUTES) {
-                m1 = Math.max(0, m2 - 30);
+                m1 = Math.max(0, snapMinutes15(m2 - 30));
+                if (m2 - m1 < MIN_DURATION_MINUTES) {
+                    m1 = Math.max(0, m1 - 15);
+                }
             }
         }
         return new int[]{m1, m2};

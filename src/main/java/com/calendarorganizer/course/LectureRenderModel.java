@@ -7,6 +7,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 public final class LectureRenderModel {
 
@@ -37,7 +40,11 @@ public final class LectureRenderModel {
         PPTX_SLIDE,
         IMAGE,
         TEXT_DOC,
-        UNSUPPORTED
+        UNSUPPORTED,
+        DEFERRED_FILE
+    }
+
+    public record RenderLoadProgress(int completedUnits, int totalUnits, String currentLabel) {
     }
 
     public static final class RenderEntry {
@@ -116,15 +123,25 @@ public final class LectureRenderModel {
         private final List<RenderEntry> entries;
         private final Map<CourseItem, Integer> itemStartIndices;
         private final int totalContentUnits;
+        private final boolean cancelled;
 
         public RenderBuildResult(List<CourseItem> pickerItems,
                                  List<RenderEntry> entries,
                                  Map<CourseItem, Integer> itemStartIndices,
                                  int totalContentUnits) {
+            this(pickerItems, entries, itemStartIndices, totalContentUnits, false);
+        }
+
+        public RenderBuildResult(List<CourseItem> pickerItems,
+                                 List<RenderEntry> entries,
+                                 Map<CourseItem, Integer> itemStartIndices,
+                                 int totalContentUnits,
+                                 boolean cancelled) {
             this.pickerItems = pickerItems;
             this.entries = entries;
             this.itemStartIndices = itemStartIndices;
             this.totalContentUnits = totalContentUnits;
+            this.cancelled = cancelled;
         }
 
         public List<CourseItem> getPickerItems() {
@@ -141,6 +158,10 @@ public final class LectureRenderModel {
 
         public int getTotalContentUnits() {
             return totalContentUnits;
+        }
+
+        public boolean isCancelled() {
+            return cancelled;
         }
     }
 
@@ -181,18 +202,141 @@ public final class LectureRenderModel {
     }
 
     public static RenderBuildResult buildEntriesForItems(List<CourseItem> items, CourseFilePreviewer previewer) {
+        return buildEntriesInternal(items, previewer, null, false, -1L, null, null);
+    }
+
+    public static RenderBuildResult buildLazyEntriesForItems(List<CourseItem> items,
+                                                             CourseFilePreviewer previewer,
+                                                             CourseItem preferredItem,
+                                                             BiConsumer<Integer, Integer> progressCallback,
+                                                             BooleanSupplier cancelled) {
+        Consumer<RenderLoadProgress> listener = progressCallback == null
+                ? null
+                : progress -> progressCallback.accept(progress.completedUnits(), progress.totalUnits());
+        return buildLazyEntriesForItems(items, previewer, preferredItem, listener, cancelled);
+    }
+
+    public static RenderBuildResult buildLazyEntriesForItems(List<CourseItem> items,
+                                                             CourseFilePreviewer previewer,
+                                                             CourseItem preferredItem,
+                                                             Consumer<RenderLoadProgress> progressListener,
+                                                             BooleanSupplier cancelled) {
+        long expectedGen = previewer != null ? previewer.getPdfRenderService().getRenderGeneration() : -1L;
+        return buildLazyEntriesForItems(items, previewer, preferredItem, expectedGen, progressListener, cancelled);
+    }
+
+    public static RenderBuildResult buildLazyEntriesForItems(List<CourseItem> items,
+                                                             CourseFilePreviewer previewer,
+                                                             CourseItem preferredItem,
+                                                             long expectedPdfGeneration,
+                                                             Consumer<RenderLoadProgress> progressListener,
+                                                             BooleanSupplier cancelled) {
+        return buildEntriesInternal(
+                items,
+                previewer,
+                preferredItem,
+                true,
+                expectedPdfGeneration,
+                progressListener,
+                cancelled
+        );
+    }
+
+    public static List<RenderEntry> expandItemEntries(CourseItem item,
+                                                      CourseFilePreviewer previewer,
+                                                      BooleanSupplier cancelled) {
+        long expectedGen = previewer != null ? previewer.getPdfRenderService().getRenderGeneration() : -1L;
+        return expandItemEntries(item, previewer, expectedGen, cancelled);
+    }
+
+    public static List<RenderEntry> expandItemEntries(CourseItem item,
+                                                      CourseFilePreviewer previewer,
+                                                      long expectedPdfGeneration,
+                                                      BooleanSupplier cancelled) {
+        if (item == null || previewer == null || (cancelled != null && cancelled.getAsBoolean())) {
+            return List.of();
+        }
+        Path path = item.getFilePath();
+        if (path == null || !Files.isRegularFile(path)) {
+            return List.of();
+        }
+        List<RenderEntry> expanded = new ArrayList<>();
+        if (item.isMarkdown()) {
+            expanded.add(new RenderEntry(
+                    item,
+                    EntryKind.TEXT_DOC,
+                    0,
+                    1,
+                    0.0,
+                    item.getFileName(),
+                    null
+            ));
+            return expanded;
+        }
+        CourseFilePreviewer.PreviewKind kind = previewer.detectKind(path);
+        switch (kind) {
+            case PDF:
+                if (appendPdfEntries(item, path, previewer, expanded, expectedPdfGeneration, cancelled) < 0) {
+                    return List.of();
+                }
+                break;
+            case PPTX:
+                appendPptxEntries(item, path, previewer, expanded);
+                break;
+            case IMAGE:
+                expanded.add(new RenderEntry(item, EntryKind.IMAGE, 0, 1, 0.75, item.getFileName(), null));
+                break;
+            case TEXT:
+                expanded.add(new RenderEntry(item, EntryKind.TEXT_DOC, 0, 1, 0.0, item.getFileName(), null));
+                break;
+            default:
+                expanded.add(new RenderEntry(
+                        item,
+                        EntryKind.UNSUPPORTED,
+                        0,
+                        1,
+                        0.0,
+                        item.getFileName(),
+                        buildUnsupportedSummary(path)
+                ));
+                break;
+        }
+        return expanded;
+    }
+
+    private static RenderBuildResult buildEntriesInternal(List<CourseItem> items,
+                                                          CourseFilePreviewer previewer,
+                                                          CourseItem preferredItem,
+                                                          boolean lazyUnrequested,
+                                                          long expectedPdfGeneration,
+                                                          Consumer<RenderLoadProgress> progressListener,
+                                                          BooleanSupplier cancelled) {
         if (items == null || items.isEmpty()) {
-            return new RenderBuildResult(List.of(), List.of(), Map.of(), 0);
+            return new RenderBuildResult(List.of(), List.of(), Map.of(), 0, false);
         }
 
-        List<CourseItem> pickerItems = new ArrayList<>(items.size());
+        CourseItem activeTarget = lazyUnrequested ? resolveActiveTarget(items, preferredItem) : null;
+        int total = items.size();
+        int completed = 0;
+        if (progressListener != null) {
+            progressListener.accept(new RenderLoadProgress(0, total, ""));
+        }
+
+        List<CourseItem> pickerItems = new ArrayList<>(total);
         List<RenderEntry> entries = new ArrayList<>();
         Map<CourseItem, Integer> startIndices = new LinkedHashMap<>();
         int totalUnits = 0;
 
         for (CourseItem item : items) {
-            Path path = item.getFilePath();
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                return new RenderBuildResult(List.of(), List.of(), Map.of(), 0, true);
+            }
+            Path path = item != null ? item.getFilePath() : null;
             if (path == null || !Files.isRegularFile(path)) {
+                completed++;
+                if (progressListener != null) {
+                    progressListener.accept(new RenderLoadProgress(completed, total, item != null ? item.getFileName() : ""));
+                }
                 continue;
             }
             pickerItems.add(item);
@@ -218,49 +362,118 @@ public final class LectureRenderModel {
                         null
                 ));
                 totalUnits++;
-                continue;
+            } else {
+                CourseFilePreviewer.PreviewKind kind = previewer.detectKind(path);
+                switch (kind) {
+                    case PDF:
+                        if (!lazyUnrequested || item.equals(activeTarget)) {
+                            int added = appendPdfEntries(
+                                    item,
+                                    path,
+                                    previewer,
+                                    entries,
+                                    expectedPdfGeneration,
+                                    cancelled
+                            );
+                            if (added < 0) {
+                                return new RenderBuildResult(List.of(), List.of(), Map.of(), 0, true);
+                            }
+                            totalUnits += added;
+                        } else {
+                            entries.add(new RenderEntry(
+                                    item,
+                                    EntryKind.DEFERRED_FILE,
+                                    0,
+                                    1,
+                                    0.75,
+                                    item.getFileName(),
+                                    kind.name(),
+                                    readModifiedMillis(path)
+                            ));
+                            totalUnits++;
+                        }
+                        break;
+                    case PPTX:
+                        if (!lazyUnrequested || item.equals(activeTarget)) {
+                            totalUnits += appendPptxEntries(item, path, previewer, entries);
+                        } else {
+                            entries.add(new RenderEntry(
+                                    item,
+                                    EntryKind.DEFERRED_FILE,
+                                    0,
+                                    1,
+                                    0.75,
+                                    item.getFileName(),
+                                    kind.name(),
+                                    readModifiedMillis(path)
+                            ));
+                            totalUnits++;
+                        }
+                        break;
+                    case IMAGE:
+                        entries.add(new RenderEntry(item, EntryKind.IMAGE, 0, 1, 0.75, item.getFileName(), null));
+                        totalUnits++;
+                        break;
+                    case TEXT:
+                        entries.add(new RenderEntry(item, EntryKind.TEXT_DOC, 0, 1, 0.0, item.getFileName(), null));
+                        totalUnits++;
+                        break;
+                    default:
+                        entries.add(new RenderEntry(
+                                item,
+                                EntryKind.UNSUPPORTED,
+                                0,
+                                1,
+                                0.0,
+                                item.getFileName(),
+                                buildUnsupportedSummary(path)
+                        ));
+                        totalUnits++;
+                        break;
+                }
             }
 
-            CourseFilePreviewer.PreviewKind kind = previewer.detectKind(path);
-            switch (kind) {
-                case PDF:
-                    totalUnits += appendPdfEntries(item, path, previewer, entries);
-                    break;
-                case PPTX:
-                    totalUnits += appendPptxEntries(item, path, previewer, entries);
-                    break;
-                case IMAGE:
-                    entries.add(new RenderEntry(item, EntryKind.IMAGE, 0, 1, 0.75, item.getFileName(), null));
-                    totalUnits++;
-                    break;
-                case TEXT:
-                    entries.add(new RenderEntry(item, EntryKind.TEXT_DOC, 0, 1, 0.0, item.getFileName(), null));
-                    totalUnits++;
-                    break;
-                default:
-                    entries.add(new RenderEntry(
-                            item,
-                            EntryKind.UNSUPPORTED,
-                            0,
-                            1,
-                            0.0,
-                            item.getFileName(),
-                            buildUnsupportedSummary(path)
-                    ));
-                    totalUnits++;
-                    break;
+            completed++;
+            if (progressListener != null) {
+                progressListener.accept(new RenderLoadProgress(completed, total, item.getFileName()));
             }
         }
 
-        return new RenderBuildResult(pickerItems, entries, startIndices, totalUnits);
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return new RenderBuildResult(List.of(), List.of(), Map.of(), 0, true);
+        }
+        return new RenderBuildResult(pickerItems, entries, startIndices, totalUnits, false);
+    }
+
+    private static CourseItem resolveActiveTarget(List<CourseItem> items, CourseItem preferredItem) {
+        if (preferredItem != null && preferredItem.getFilePath() != null && Files.isRegularFile(preferredItem.getFilePath())) {
+            for (CourseItem item : items) {
+                if (preferredItem.equals(item)) {
+                    return item;
+                }
+            }
+        }
+        for (CourseItem item : items) {
+            if (item != null && item.getFilePath() != null && Files.isRegularFile(item.getFilePath())) {
+                return item;
+            }
+        }
+        return null;
     }
 
     private static int appendPdfEntries(CourseItem item,
                                         Path path,
                                         CourseFilePreviewer previewer,
-                                        List<RenderEntry> entries) {
+                                        List<RenderEntry> entries,
+                                        long expectedPdfGeneration,
+                                        BooleanSupplier cancelled) {
         try {
-            PdfRenderService.PdfMetadata meta = previewer.inspectPdf(path);
+            PdfRenderService.PdfMetadata meta = (expectedPdfGeneration >= 0L || cancelled != null)
+                    ? previewer.inspectPdf(path, expectedPdfGeneration, cancelled)
+                    : previewer.inspectPdf(path);
+            if (meta == null) {
+                return -1;
+            }
             int total = meta.getPageCount();
             for (int i = 0; i < total; i++) {
                 entries.add(new RenderEntry(
@@ -294,9 +507,8 @@ public final class LectureRenderModel {
                                          CourseFilePreviewer previewer,
                                          List<RenderEntry> entries) {
         try {
-            CourseFilePreviewer.PptxPreview pptx = previewer.extractPptx(path);
-            List<String> slides = pptx.getSlides();
-            int total = slides.size();
+            int total = previewer.countPptxSlides(path);
+            long mtime = readModifiedMillis(path);
             for (int i = 0; i < total; i++) {
                 entries.add(new RenderEntry(
                         item,
@@ -305,7 +517,8 @@ public final class LectureRenderModel {
                         total,
                         0.0,
                         item.getFileName() + " — Slide " + (i + 1) + " / " + total,
-                        slides.get(i)
+                        null,
+                        mtime
                 ));
             }
             return total;
@@ -317,9 +530,17 @@ public final class LectureRenderModel {
                     1,
                     0.0,
                     item.getFileName(),
-                    "Could not extract slides (" + ex.getMessage() + "). Click Open Externally."
+                    "Could not read presentation (" + ex.getMessage() + "). Click Open Externally."
             ));
             return 1;
+        }
+    }
+
+    private static long readModifiedMillis(Path path) {
+        try {
+            return Files.getLastModifiedTime(path).toMillis();
+        } catch (IOException ex) {
+            return 0L;
         }
     }
 

@@ -1,5 +1,7 @@
 package com.calendarorganizer.course;
 
+import com.calendarorganizer.service.AppExecutors;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -8,7 +10,14 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,6 +33,11 @@ class CourseManagerTest {
     void setUp(@TempDir Path tempDir) {
         coursesRoot = tempDir.resolve("courses");
         manager = new CourseManager(coursesRoot);
+    }
+
+    @AfterEach
+    void tearDown() {
+        AppExecutors.shutdown();
     }
 
     @Test
@@ -158,5 +172,94 @@ class CourseManagerTest {
         assertEquals(List.of("appendix.pdf", "lecture-02.pdf", "lecture-01.pdf"),
                 manager.listItems(cmpt, CourseSection.LECTURES, CourseSortOrder.NEWEST_FIRST)
                         .stream().map(CourseItem::getFileName).toList());
+    }
+
+    @Test
+    void executesAsyncCrudAndPreservesPerPathWriteOrdering() throws Exception {
+        Course course = manager.createCourseAsync("CMPT 310").get(5, TimeUnit.SECONDS);
+        List<Course> courses = manager.listCoursesAsync().get(5, TimeUnit.SECONDS);
+        assertEquals(1, courses.size());
+
+        CourseItem item = manager.createItemAsync(course, CourseSection.NOTES, "async-note", "init")
+                .get(5, TimeUnit.SECONDS);
+        assertEquals(1, manager.listItemsAsync(course, CourseSection.NOTES, CourseSortOrder.NAME_ASC)
+                .get(5, TimeUnit.SECONDS).size());
+
+        List<CompletableFuture<Void>> saves = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            saves.add(manager.saveItemAsync(item, "version-" + i));
+        }
+        CompletableFuture.allOf(saves.toArray(new CompletableFuture[0])).get(5, TimeUnit.SECONDS);
+
+        String content = manager.readItemAsync(item).get(5, TimeUnit.SECONDS);
+        assertEquals("version-10", content);
+
+        manager.deleteItemAsync(item).get(5, TimeUnit.SECONDS);
+        assertFalse(Files.exists(item.getFilePath()));
+
+        manager.deleteCourseAsync(course).get(5, TimeUnit.SECONDS);
+        assertFalse(Files.exists(course.getDirectory()));
+    }
+
+    @Test
+    void enqueuePathAsyncPropagatesExecutorRejectionToResultInsteadOfHanging(@TempDir Path tempDir) throws Exception {
+        Path key = tempDir.resolve("queued.md").toAbsolutePath().normalize();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        CompletableFuture<String> first = manager.enqueuePathAsync(key, () -> {
+            started.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("timed out");
+            }
+            return "first-ok";
+        }, AppExecutors.ioExecutor());
+
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+
+        Executor rejectingExecutor = cmd -> {
+            throw new RejectedExecutionException("executor shut down");
+        };
+        CompletableFuture<String> second = manager.enqueuePathAsync(key, () -> "should-not-run", rejectingExecutor);
+
+        release.countDown();
+        assertEquals("first-ok", first.get(5, TimeUnit.SECONDS));
+
+        ExecutionException ex = assertThrows(ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof RejectedExecutionException);
+
+        String recovered = manager.enqueuePathAsync(key, () -> "recovered", AppExecutors.ioExecutor())
+                .get(5, TimeUnit.SECONDS);
+        assertEquals("recovered", recovered);
+    }
+
+    @Test
+    void deleteCourseAsyncDrainsPendingFileChainsBeforeDeletingDirectory() throws Exception {
+        Course course = manager.createCourse("PHYS 301");
+        CourseItem note = manager.createItem(course, CourseSection.NOTES, "draft", "# Draft");
+        Path key = note.getFilePath().toAbsolutePath().normalize();
+
+        CountDownLatch saveStarted = new CountDownLatch(1);
+        CountDownLatch releaseSave = new CountDownLatch(1);
+
+        CompletableFuture<Void> inFlightSave = manager.enqueuePathAsync(key, () -> {
+            saveStarted.countDown();
+            if (!releaseSave.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("timed out waiting to release save");
+            }
+            manager.saveItem(note, "# Updated while deleting");
+            return null;
+        }, AppExecutors.ioExecutor());
+
+        assertTrue(saveStarted.await(5, TimeUnit.SECONDS));
+
+        CompletableFuture<Void> deleteFuture = manager.deleteCourseAsync(course);
+        Thread.sleep(60);
+        assertFalse(deleteFuture.isDone(), "deleteCourseAsync must wait for pending file chains under course dir");
+
+        releaseSave.countDown();
+        inFlightSave.get(5, TimeUnit.SECONDS);
+        deleteFuture.get(5, TimeUnit.SECONDS);
+        assertFalse(Files.exists(course.getDirectory()), "Course directory should be deleted after draining pending file chains");
     }
 }

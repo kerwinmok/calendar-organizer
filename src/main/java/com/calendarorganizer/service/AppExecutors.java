@@ -4,6 +4,7 @@ import java.util.concurrent.BlockingDeque;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -11,24 +12,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class AppExecutors {
-
-    private interface LowPriorityRenderTask extends Runnable {
-    }
-
-    private static final class PriorityRenderDeque extends LinkedBlockingDeque<Runnable> {
-        private static final int MAX_PREFETCH_QUEUE_SIZE = 4;
-
-        @Override
-        public boolean offer(Runnable runnable) {
-            if (runnable instanceof LowPriorityRenderTask) {
-                if (size() >= MAX_PREFETCH_QUEUE_SIZE) {
-                    return false;
-                }
-                return offerLast(runnable);
-            }
-            return offerFirst(runnable);
-        }
-    }
 
     private static final Object LOCK = new Object();
     private static ThreadPoolExecutor ioPool;
@@ -55,32 +38,66 @@ public final class AppExecutors {
         }
     }
 
-    public static void submitRenderPrefetch(Runnable task) {
-        if (task == null) {
-            return;
+    public static void shutdown() {
+        ThreadPoolExecutor ioToStop;
+        ThreadPoolExecutor renderToStop;
+        synchronized (LOCK) {
+            ioToStop = ioPool;
+            ioPool = null;
+            renderToStop = renderPool;
+            renderPool = null;
         }
-        renderExecutor().execute((LowPriorityRenderTask) task::run);
+        shutdownGracefully(ioToStop, 3L, TimeUnit.SECONDS, 2L, TimeUnit.SECONDS);
+        shutdownImmediate(renderToStop, 5L, TimeUnit.SECONDS);
     }
 
-    public static void shutdown() {
-        synchronized (LOCK) {
-            if (ioPool != null) {
-                ioPool.shutdownNow();
-                ioPool = null;
+    private static void shutdownGracefully(ThreadPoolExecutor pool,
+                                           long gracefulTimeout,
+                                           TimeUnit gracefulUnit,
+                                           long forceTimeout,
+                                           TimeUnit forceUnit) {
+        if (pool == null) {
+            return;
+        }
+        pool.shutdown();
+        try {
+            if (!pool.awaitTermination(gracefulTimeout, gracefulUnit)) {
+                pool.shutdownNow();
+                pool.awaitTermination(forceTimeout, forceUnit);
             }
-            if (renderPool != null) {
-                renderPool.shutdownNow();
-                renderPool = null;
+        } catch (InterruptedException ex) {
+            pool.shutdownNow();
+            try {
+                pool.awaitTermination(forceTimeout, forceUnit);
+            } catch (InterruptedException ignored) {
             }
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void shutdownImmediate(ThreadPoolExecutor pool, long timeout, TimeUnit unit) {
+        if (pool == null) {
+            return;
+        }
+        pool.shutdownNow();
+        try {
+            pool.awaitTermination(timeout, unit);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
     }
 
     private static ThreadPoolExecutor createRenderPool() {
         ThreadFactory factory = createNamedDaemonFactory("calendar-render-");
-        BlockingDeque<Runnable> queue = new PriorityRenderDeque();
+        BlockingDeque<Runnable> queue = new LinkedBlockingDeque<>() {
+            @Override
+            public boolean offer(Runnable runnable) {
+                return offerFirst(runnable);
+            }
+        };
         RejectedExecutionHandler rejectedHandler = (runnable, executor) -> {
-            if (executor.isShutdown() || runnable instanceof LowPriorityRenderTask) {
-                return;
+            if (executor.isShutdown()) {
+                throw new RejectedExecutionException("Render executor is shut down");
             }
         };
         ThreadPoolExecutor pool = new ThreadPoolExecutor(

@@ -101,6 +101,9 @@ public class IcsExporter {
         appendFoldedLine(sb, "SUMMARY:" + escapeText(rule.getTitle()));
         appendFoldedLine(sb, "DTSTART:" + dtStart.format(BASIC_DT));
         appendFoldedLine(sb, "DTEND:" + dtEnd.format(BASIC_DT));
+        if (rule.getNotes() != null && !rule.getNotes().isBlank()) {
+            appendFoldedLine(sb, "DESCRIPTION:" + escapeText(rule.getNotes()));
+        }
         appendFoldedLine(sb, rrule.toString());
         appendFoldedLine(sb, "CATEGORIES:" + rule.getCategory().name());
         appendFoldedLine(sb, "END:VEVENT");

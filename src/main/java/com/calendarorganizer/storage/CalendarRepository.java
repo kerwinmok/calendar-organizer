@@ -29,7 +29,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.StringJoiner;
 
-public class CalendarRepository {
+public class CalendarRepository implements AutoCloseable {
 
     private static final DateTimeFormatter DT_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
@@ -730,11 +730,17 @@ public class CalendarRepository {
         try (Connection conn = dbManager.openConnection(); Statement stmt = conn.createStatement()) {
             stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
             stmt.execute("VACUUM");
+            stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
             stmt.execute("PRAGMA optimize");
         } catch (SQLException e) {
             throw new IllegalStateException("failed to optimize database", e);
         }
         return getStorageStats();
+    }
+
+    @Override
+    public void close() {
+        dbManager.close();
     }
 
     private long computeDatabaseBytes() {

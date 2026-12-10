@@ -9,6 +9,7 @@ import com.calendarorganizer.model.GoalType;
 import com.calendarorganizer.model.RecurringRule;
 import com.calendarorganizer.model.ScheduleGoal;
 import com.calendarorganizer.model.SchedulePreferences;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -16,13 +17,20 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -31,13 +39,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CalendarRepositoryTest {
 
+    private DatabaseManager db;
     private CalendarRepository repository;
 
     @BeforeEach
     void setUp(@TempDir Path tempDir) {
-        DatabaseManager db = new DatabaseManager(tempDir.resolve("test.db"));
+        db = new DatabaseManager(tempDir.resolve("test.db"));
         db.initialize();
         repository = new CalendarRepository(db);
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (repository != null) {
+            repository.close();
+        }
     }
 
     @Test
@@ -391,16 +407,143 @@ class CalendarRepositoryTest {
             );
         }
 
-        DatabaseManager db = new DatabaseManager(legacyDbPath);
-        db.initialize();
-        CalendarRepository migratedRepo = new CalendarRepository(db);
+        try (DatabaseManager legacyDb = new DatabaseManager(legacyDbPath)) {
+            legacyDb.initialize();
+            CalendarRepository migratedRepo = new CalendarRepository(legacyDb);
 
-        assertEquals(3, migratedRepo.findAllCalendars().size());
-        List<CalendarEvent> loaded = migratedRepo.findAllEvents();
-        assertEquals(1, loaded.size());
-        assertEquals("Existing Event", loaded.get(0).getTitle());
-        assertEquals("Legacy notes", loaded.get(0).getNotes());
-        assertEquals(1L, loaded.get(0).getCalendarId());
-        assertEquals(EventColor.DEFAULT, loaded.get(0).getColor());
+            assertEquals(3, migratedRepo.findAllCalendars().size());
+            List<CalendarEvent> loaded = migratedRepo.findAllEvents();
+            assertEquals(1, loaded.size());
+            assertEquals("Existing Event", loaded.get(0).getTitle());
+            assertEquals("Legacy notes", loaded.get(0).getNotes());
+            assertEquals(1L, loaded.get(0).getCalendarId());
+            assertEquals(EventColor.DEFAULT, loaded.get(0).getColor());
+        }
+    }
+
+    @Test
+    void reusesCachedConnectionAcrossQueriesAndReopensCleanlyAfterClose() {
+        assertTrue(db.isConnectionOpen());
+        assertEquals(1L, db.getPhysicalOpenCount());
+
+        for (int i = 0; i < 30; i++) {
+            repository.saveEvent(CalendarEvent.create(
+                    "Event " + i,
+                    LocalDateTime.of(2026, 11, 16, 9, 0).plusMinutes(i),
+                    LocalDateTime.of(2026, 11, 16, 9, 30).plusMinutes(i),
+                    EventCategory.STUDY,
+                    EventSource.MANUAL
+            ));
+            repository.findAllEvents();
+            repository.saveTheme(i % 2 == 0 ? "paper" : "charcoal");
+            repository.loadTheme();
+        }
+        assertEquals(1L, db.getPhysicalOpenCount());
+        assertTrue(db.isConnectionOpen());
+
+        db.close();
+        assertFalse(db.isConnectionOpen());
+        db.close(); // idempotent
+
+        assertEquals(3, repository.findAllCalendars().size());
+        assertEquals(30, repository.findAllEvents().size());
+        assertEquals(2L, db.getPhysicalOpenCount());
+        assertTrue(db.isConnectionOpen());
+    }
+
+    @Test
+    void rejectsClosedLeaseRollsBackUncommittedAutoCommitAndUnwrapsSqlException() throws SQLException {
+        Connection lease = db.openConnection();
+        lease.setAutoCommit(false);
+        try (Statement stmt = lease.createStatement()) {
+            stmt.executeUpdate(
+                    "INSERT INTO events (uid, title, start_time, end_time, category, source, notes) "
+                            + "VALUES ('uncommitted-1', 'Ghost Event', '2026-11-18T10:00:00', '2026-11-18T11:00:00', 'BUSY', 'MANUAL', '')"
+            );
+        }
+        lease.close();
+        assertTrue(lease.isClosed());
+        assertThrows(SQLException.class, lease::createStatement);
+
+        assertTrue(repository.findAllEvents().isEmpty());
+        try (Connection next = db.openConnection()) {
+            assertTrue(next.getAutoCommit());
+        }
+
+        assertThrows(IllegalArgumentException.class,
+                () -> repository.createCalendar("General", EventColor.BLUE));
+    }
+
+    @Test
+    void isolatesDistinctDatabasePathsAndSupportsConcurrentAccess(@TempDir Path tempDir) throws Exception {
+        try (DatabaseManager dbB = new DatabaseManager(tempDir.resolve("second.db"))) {
+            dbB.initialize();
+            CalendarRepository repoB = new CalendarRepository(dbB);
+            repoB.saveTheme("paper");
+            repository.saveTheme("midnight");
+
+            assertEquals("paper", repoB.loadTheme());
+            assertEquals("midnight", repository.loadTheme());
+            assertEquals(1L, db.getPhysicalOpenCount());
+            assertEquals(1L, dbB.getPhysicalOpenCount());
+        }
+
+        int workers = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        CountDownLatch startGate = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int t = 0; t < workers; t++) {
+                final int workerId = t;
+                futures.add(pool.submit(() -> {
+                    startGate.await(5, TimeUnit.SECONDS);
+                    for (int k = 0; k < 5; k++) {
+                        repository.saveEvent(CalendarEvent.create(
+                                "W" + workerId + "-" + k,
+                                LocalDateTime.of(2026, 11, 16, 8, 0).plusMinutes(workerId * 10L + k),
+                                LocalDateTime.of(2026, 11, 16, 8, 5).plusMinutes(workerId * 10L + k),
+                                EventCategory.WORK,
+                                EventSource.MANUAL
+                        ));
+                        repository.findAllEvents();
+                        repository.savePreference("k-" + workerId, "v-" + k);
+                        repository.loadPreference("k-" + workerId, "");
+                    }
+                    return null;
+                }));
+            }
+            startGate.countDown();
+            for (Future<?> f : futures) {
+                f.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertEquals(workers * 5, repository.findAllEvents().size());
+        assertEquals(1L, db.getPhysicalOpenCount());
+    }
+
+    @Test
+    void initializeIsIdempotentAndOptimizeCheckpointsWal() {
+        repository.saveEvent(CalendarEvent.create(
+                "Persisted",
+                LocalDateTime.of(2026, 11, 18, 12, 0),
+                LocalDateTime.of(2026, 11, 18, 13, 0),
+                EventCategory.GENERAL,
+                EventSource.MANUAL
+        ));
+        db.initialize();
+        assertEquals(3, repository.findAllCalendars().size());
+        assertEquals(1, repository.findAllEvents().size());
+
+        StorageStats stats = repository.optimizeDatabase();
+        assertEquals(1, stats.getEventCount());
+        assertTrue(stats.getDatabaseBytes() > 0L);
+
+        repository.saveTheme("paper");
+        StorageStats cleared = repository.clearAllCalendarData();
+        assertEquals(0, cleared.getEventCount());
+        assertEquals("paper", repository.loadTheme());
     }
 }

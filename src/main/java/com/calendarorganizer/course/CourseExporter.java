@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -26,6 +27,7 @@ public class CourseExporter {
     }
 
     private Path writeZip(List<Course> courses, Path zipFile) throws IOException {
+        courseManager.awaitPendingWrites(3L, TimeUnit.SECONDS);
         Path absZip = zipFile.toAbsolutePath().normalize();
         Path parent = absZip.getParent();
         if (parent != null) {

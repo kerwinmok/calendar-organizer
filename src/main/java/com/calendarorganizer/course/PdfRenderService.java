@@ -1,5 +1,6 @@
 package com.calendarorganizer.course;
 
+import com.calendarorganizer.service.AppExecutors;
 import javafx.scene.image.PixelFormat;
 import javafx.scene.image.WritableImage;
 import org.apache.pdfbox.Loader;
@@ -21,6 +22,12 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 public class PdfRenderService implements AutoCloseable {
 
@@ -94,6 +101,9 @@ public class PdfRenderService implements AutoCloseable {
     private final PdfPageCache pageCache;
     private final Object docsLock = new Object();
     private final Object metadataLock = new Object();
+    private final AtomicLong renderGeneration = new AtomicLong(0L);
+    private final Set<CompletableFuture<Void>> pendingCloses = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
     private final Map<Path, PdfDocHandle> openDocs = new LinkedHashMap<>(4, 0.75f, true);
     private final Map<Path, PdfMetadata> metadataCache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -110,35 +120,84 @@ public class PdfRenderService implements AutoCloseable {
         this.pageCache = pageCache;
     }
 
+    public long getRenderGeneration() {
+        return renderGeneration.get();
+    }
+
+    private boolean isAborted(long expectedGen, BooleanSupplier cancelled) {
+        return closed
+                || (expectedGen >= 0L && renderGeneration.get() != expectedGen)
+                || (cancelled != null && cancelled.getAsBoolean());
+    }
+
     public PdfMetadata inspectPdf(Path pdfPath) throws IOException {
+        return inspectPdfInternal(pdfPath, true, 0L, null, false);
+    }
+
+    public PdfMetadata inspectPdf(Path pdfPath,
+                                  long expectedGeneration,
+                                  BooleanSupplier cancelled) throws IOException {
+        return inspectPdfInternal(pdfPath, false, expectedGeneration, cancelled, true);
+    }
+
+    private PdfMetadata inspectPdfInternal(Path pdfPath,
+                                           boolean captureCurrentGen,
+                                           long expectedGen,
+                                           BooleanSupplier cancelled,
+                                           boolean returnNullOnAbort) throws IOException {
+        if (returnNullOnAbort && isAborted(expectedGen, cancelled)) {
+            return null;
+        }
         Path normalized = validatePdfPath(pdfPath);
         long mtime = readModifiedMillis(normalized);
+        long gen = captureCurrentGen ? renderGeneration.get() : expectedGen;
 
         synchronized (metadataLock) {
+            if (returnNullOnAbort && isAborted(gen, cancelled)) {
+                return null;
+            }
             PdfMetadata cachedMeta = metadataCache.get(normalized);
             if (cachedMeta != null && cachedMeta.getLastModifiedMillis() == mtime) {
                 return cachedMeta;
             }
         }
 
+        if (returnNullOnAbort && isAborted(gen, cancelled)) {
+            return null;
+        }
+
         PdfMetadata extracted = null;
         PdfDocHandle cached = peekOpenHandle(normalized, mtime);
         if (cached != null) {
             synchronized (cached.renderLock) {
-                if (!cached.closed) {
+                if (!cached.closed && !(returnNullOnAbort && isAborted(gen, cancelled))) {
                     extracted = extractMetadata(cached.document, mtime);
                 }
             }
         }
 
         if (extracted == null) {
+            if (returnNullOnAbort && isAborted(gen, cancelled)) {
+                return null;
+            }
             try (PDDocument doc = loadDocument(normalized)) {
+                if (returnNullOnAbort && isAborted(gen, cancelled)) {
+                    return null;
+                }
                 extracted = extractMetadata(doc, mtime);
             }
         }
 
-        synchronized (metadataLock) {
-            metadataCache.put(normalized, extracted);
+        if (!isAborted(gen, cancelled)) {
+            synchronized (metadataLock) {
+                if (!isAborted(gen, cancelled)) {
+                    metadataCache.put(normalized, extracted);
+                } else if (returnNullOnAbort) {
+                    return null;
+                }
+            }
+        } else if (returnNullOnAbort) {
+            return null;
         }
         return extracted;
     }
@@ -149,7 +208,10 @@ public class PdfRenderService implements AutoCloseable {
         long mtime = readModifiedMillis(normalized);
 
         for (int attempt = 0; attempt < 2; attempt++) {
-            PdfDocHandle handle = acquireDocHandle(normalized, mtime);
+            PdfDocHandle handle = acquireDocHandle(normalized, mtime, -1L, null);
+            if (handle == null) {
+                break;
+            }
             synchronized (handle.renderLock) {
                 if (handle.closed) {
                     continue;
@@ -197,36 +259,90 @@ public class PdfRenderService implements AutoCloseable {
     }
 
     public WritableImage renderPageFxImage(Path pdfPath, int pageIndex, int targetWidthPx) throws IOException {
+        return renderPageFxImageInternal(pdfPath, pageIndex, targetWidthPx, true, 0L, null);
+    }
+
+    public WritableImage renderPageFxImage(Path pdfPath,
+                                           int pageIndex,
+                                           int targetWidthPx,
+                                           long expectedGeneration,
+                                           BooleanSupplier cancelled) throws IOException {
+        return renderPageFxImageInternal(pdfPath, pageIndex, targetWidthPx, false, expectedGeneration, cancelled);
+    }
+
+    private WritableImage renderPageFxImageInternal(Path pdfPath,
+                                                    int pageIndex,
+                                                    int targetWidthPx,
+                                                    boolean captureCurrentGen,
+                                                    long expectedGen,
+                                                    BooleanSupplier cancelled) throws IOException {
+        long gen = captureCurrentGen ? renderGeneration.get() : expectedGen;
+        if (isAborted(gen, cancelled)) {
+            return null;
+        }
         Path normalized = validatePdfPath(pdfPath);
         long mtime = readModifiedMillis(normalized);
+        if (captureCurrentGen) {
+            gen = renderGeneration.get();
+        }
+        if (isAborted(gen, cancelled)) {
+            return null;
+        }
         int safePage = Math.max(0, pageIndex);
         int bucket = toWidthBucket(targetWidthPx);
         PdfPageCache.PageCacheKey key = new PdfPageCache.PageCacheKey(normalized, mtime, safePage, bucket);
 
-        WritableImage cached = pageCache.get(key);
-        if (cached != null) {
-            return cached;
+        synchronized (pageCache) {
+            if (isAborted(gen, cancelled)) {
+                return null;
+            }
+            WritableImage cached = pageCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
         }
 
         for (int attempt = 0; attempt < 2; attempt++) {
-            PdfDocHandle handle = acquireDocHandle(normalized, mtime);
+            if (isAborted(gen, cancelled)) {
+                return null;
+            }
+            PdfDocHandle handle = acquireDocHandle(normalized, mtime, gen, cancelled);
+            if (handle == null) {
+                return null;
+            }
             synchronized (handle.renderLock) {
                 if (handle.closed) {
                     continue;
                 }
-                WritableImage rechecked = pageCache.get(key);
-                if (rechecked != null) {
-                    return rechecked;
+                if (isAborted(gen, cancelled)) {
+                    return null;
+                }
+                synchronized (pageCache) {
+                    if (isAborted(gen, cancelled)) {
+                        return null;
+                    }
+                    WritableImage rechecked = pageCache.get(key);
+                    if (rechecked != null) {
+                        return rechecked;
+                    }
                 }
                 BufferedImage buffered = renderWithHandle(handle, safePage, bucket);
                 WritableImage fxImage;
                 try {
+                    if (isAborted(gen, cancelled)) {
+                        return null;
+                    }
                     fxImage = toWritableImage(buffered);
                 } finally {
                     buffered.flush();
                 }
                 long estimateBytes = (long) buffered.getWidth() * buffered.getHeight() * 4L;
-                pageCache.put(key, fxImage, estimateBytes);
+                synchronized (pageCache) {
+                    if (isAborted(gen, cancelled)) {
+                        return null;
+                    }
+                    pageCache.put(key, fxImage, estimateBytes);
+                }
                 return fxImage;
             }
         }
@@ -251,8 +367,54 @@ public class PdfRenderService implements AutoCloseable {
         }
     }
 
+    public CompletableFuture<Void> invalidateAndClearAsync() {
+        synchronized (pageCache) {
+            renderGeneration.incrementAndGet();
+            pageCache.clear();
+        }
+        synchronized (metadataLock) {
+            metadataCache.clear();
+        }
+        List<PdfDocHandle> toClose;
+        synchronized (docsLock) {
+            toClose = new ArrayList<>(openDocs.values());
+            openDocs.clear();
+        }
+        if (toClose.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        pendingCloses.add(future);
+        Runnable closeTask = () -> {
+            try {
+                for (PdfDocHandle handle : toClose) {
+                    handle.closeQuietly();
+                }
+                future.complete(null);
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            } finally {
+                pendingCloses.remove(future);
+            }
+        };
+        try {
+            AppExecutors.ioExecutor().execute(closeTask);
+        } catch (Throwable rejected) {
+            Thread fallback = new Thread(closeTask, "pdf-close-fallback");
+            fallback.setDaemon(true);
+            fallback.start();
+        }
+        return future;
+    }
+
     public void clearCache() {
-        pageCache.clear();
+        synchronized (pageCache) {
+            renderGeneration.incrementAndGet();
+            pageCache.clear();
+        }
+        synchronized (metadataLock) {
+            metadataCache.clear();
+        }
     }
 
     public void closeAllDocuments() {
@@ -268,15 +430,40 @@ public class PdfRenderService implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
+        synchronized (pageCache) {
+            renderGeneration.incrementAndGet();
+            pageCache.clear();
+        }
         synchronized (metadataLock) {
             metadataCache.clear();
         }
         closeAllDocuments();
-        clearCache();
+        CompletableFuture<?>[] remaining = pendingCloses.toArray(new CompletableFuture[0]);
+        if (remaining.length > 0) {
+            try {
+                CompletableFuture.allOf(remaining).get(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     public PdfPageCache getPageCache() {
         return pageCache;
+    }
+
+    public int getOpenDocsCount() {
+        synchronized (docsLock) {
+            return openDocs.size();
+        }
+    }
+
+    public int getMetadataCacheCount() {
+        synchronized (metadataLock) {
+            return metadataCache.size();
+        }
     }
 
     private BufferedImage renderWithHandle(PdfDocHandle handle, int pageIndex, int targetWidthPx) throws IOException {
@@ -297,7 +484,11 @@ public class PdfRenderService implements AutoCloseable {
         if (estPixels > MAX_RENDER_PIXELS && estPixels > 0.0) {
             scale = (float) (scale * Math.sqrt(MAX_RENDER_PIXELS / estPixels));
         }
-        return handle.renderer.renderImage(safePage, scale, ImageType.RGB);
+        return renderDocumentPage(handle.renderer, safePage, scale);
+    }
+
+    protected BufferedImage renderDocumentPage(PDFRenderer renderer, int pageIndex, float scale) throws IOException {
+        return renderer.renderImage(pageIndex, scale, ImageType.RGB);
     }
 
     private PdfMetadata extractMetadata(PDDocument doc, long lastModifiedMillis) throws IOException {
@@ -365,9 +556,18 @@ public class PdfRenderService implements AutoCloseable {
         }
     }
 
-    private PdfDocHandle acquireDocHandle(Path normalized, long mtime) throws IOException {
+    private PdfDocHandle acquireDocHandle(Path normalized,
+                                         long mtime,
+                                         long expectedGen,
+                                         BooleanSupplier cancelled) throws IOException {
+        if (isAborted(expectedGen, cancelled)) {
+            return null;
+        }
         PdfDocHandle stale = null;
         synchronized (docsLock) {
+            if (isAborted(expectedGen, cancelled)) {
+                return null;
+            }
             PdfDocHandle existing = openDocs.get(normalized);
             if (existing != null) {
                 if (existing.lastModifiedMillis == mtime && !existing.closed) {
@@ -382,37 +582,47 @@ public class PdfRenderService implements AutoCloseable {
             pageCache.evictFile(normalized);
         }
 
+        if (isAborted(expectedGen, cancelled)) {
+            return null;
+        }
         PDDocument loaded = loadDocument(normalized);
         PdfDocHandle created = new PdfDocHandle(mtime, loaded);
         List<PdfDocHandle> evicted = new ArrayList<>();
+        PdfDocHandle result = created;
         synchronized (docsLock) {
-            PdfDocHandle racing = openDocs.get(normalized);
-            if (racing != null && racing.lastModifiedMillis == mtime && !racing.closed) {
+            if (isAborted(expectedGen, cancelled)) {
                 evicted.add(created);
-                return racing;
-            }
-            if (racing != null) {
-                openDocs.remove(normalized);
-                evicted.add(racing);
-            }
-            openDocs.put(normalized, created);
-            while (openDocs.size() > MAX_OPEN_DOCS) {
-                Iterator<Map.Entry<Path, PdfDocHandle>> it = openDocs.entrySet().iterator();
-                if (!it.hasNext()) {
-                    break;
+                result = null;
+            } else {
+                PdfDocHandle racing = openDocs.get(normalized);
+                if (racing != null && racing.lastModifiedMillis == mtime && !racing.closed) {
+                    evicted.add(created);
+                    result = racing;
+                } else {
+                    if (racing != null) {
+                        openDocs.remove(normalized);
+                        evicted.add(racing);
+                    }
+                    openDocs.put(normalized, created);
+                    while (openDocs.size() > MAX_OPEN_DOCS) {
+                        Iterator<Map.Entry<Path, PdfDocHandle>> it = openDocs.entrySet().iterator();
+                        if (!it.hasNext()) {
+                            break;
+                        }
+                        Map.Entry<Path, PdfDocHandle> eldest = it.next();
+                        if (eldest.getValue() == created) {
+                            break;
+                        }
+                        evicted.add(eldest.getValue());
+                        it.remove();
+                    }
                 }
-                Map.Entry<Path, PdfDocHandle> eldest = it.next();
-                if (eldest.getValue() == created) {
-                    break;
-                }
-                evicted.add(eldest.getValue());
-                it.remove();
             }
         }
         for (PdfDocHandle handle : evicted) {
             handle.closeQuietly();
         }
-        return created;
+        return result;
     }
 
     private PDDocument loadDocument(Path normalized) throws IOException {

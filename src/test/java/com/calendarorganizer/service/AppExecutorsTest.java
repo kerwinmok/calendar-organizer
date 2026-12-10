@@ -9,8 +9,10 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AppExecutorsTest {
@@ -45,11 +47,14 @@ class AppExecutorsTest {
     }
 
     @Test
-    void runsVisibleRenderTasksLifoAheadOfLowPriorityPrefetch() throws Exception {
+    void runsRenderTasksLifoAndTerminatesThreadsOnShutdown() throws Exception {
         CountDownLatch blockerStarted = new CountDownLatch(1);
         CountDownLatch releaseBlocker = new CountDownLatch(1);
-        CountDownLatch allQueuedDone = new CountDownLatch(3);
+        CountDownLatch allQueuedDone = new CountDownLatch(2);
         List<String> executionOrder = Collections.synchronizedList(new ArrayList<>());
+
+        CompletableFuture<Void> ioDone = CompletableFuture.runAsync(() -> {}, AppExecutors.ioExecutor());
+        ioDone.get(5, TimeUnit.SECONDS);
 
         AppExecutors.renderExecutor().execute(() -> {
             blockerStarted.countDown();
@@ -62,10 +67,6 @@ class AppExecutorsTest {
 
         assertTrue(blockerStarted.await(5, TimeUnit.SECONDS));
 
-        AppExecutors.submitRenderPrefetch(() -> {
-            executionOrder.add("prefetch");
-            allQueuedDone.countDown();
-        });
         AppExecutors.renderExecutor().execute(() -> {
             executionOrder.add("visible-older");
             allQueuedDone.countDown();
@@ -77,6 +78,67 @@ class AppExecutorsTest {
 
         releaseBlocker.countDown();
         assertTrue(allQueuedDone.await(5, TimeUnit.SECONDS));
-        assertEquals(List.of("visible-newer", "visible-older", "prefetch"), executionOrder);
+        assertEquals(List.of("visible-newer", "visible-older"), executionOrder);
+
+        AppExecutors.shutdown();
+
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadlineNanos && hasLivePoolThreads()) {
+            Thread.sleep(20);
+        }
+        assertTrue(!hasLivePoolThreads(), "Expected executor pool threads to terminate after shutdown");
+
+        CompletableFuture<String> recreatedIo = CompletableFuture.supplyAsync(
+                () -> Thread.currentThread().getName(),
+                AppExecutors.ioExecutor()
+        );
+        CompletableFuture<String> recreatedRender = CompletableFuture.supplyAsync(
+                () -> Thread.currentThread().getName(),
+                AppExecutors.renderExecutor()
+        );
+        assertTrue(recreatedIo.get(5, TimeUnit.SECONDS).startsWith("calendar-io-"));
+        assertTrue(recreatedRender.get(5, TimeUnit.SECONDS).startsWith("calendar-render-"));
+    }
+
+    @Test
+    void shutdownAwaitsActiveIoTaskCompletionBeforeReturning() throws Exception {
+        CountDownLatch taskStarted = new CountDownLatch(1);
+        AtomicBoolean taskCompleted = new AtomicBoolean(false);
+
+        AppExecutors.ioExecutor().execute(() -> {
+            taskStarted.countDown();
+            long endNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(120);
+            boolean interrupted = false;
+            while (System.nanoTime() < endNanos) {
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException ex) {
+                    interrupted = true;
+                }
+            }
+            taskCompleted.set(true);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
+        AppExecutors.shutdown();
+
+        assertTrue(taskCompleted.get(), "AppExecutors.shutdown() must await in-flight ioExecutor task completion");
+        assertFalse(hasLivePoolThreads(), "Expected executor pool threads to have terminated before shutdown() returns");
+    }
+
+    private static boolean hasLivePoolThreads() {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (!thread.isAlive()) {
+                continue;
+            }
+            String name = thread.getName();
+            if (name.startsWith("calendar-io-") || name.startsWith("calendar-render-")) {
+                return true;
+            }
+        }
+        return false;
     }
 }

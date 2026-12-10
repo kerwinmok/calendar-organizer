@@ -35,21 +35,24 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
-public class CalendarService {
+public class CalendarService implements AutoCloseable {
 
     private static final String PREF_GEMINI_API_KEY = "gemini_api_key";
     private static final String PREF_OLLAMA_HOST = "ollama_host";
     private static final String PREF_OLLAMA_MODEL = "ollama_model";
     private static final String PREF_COURSE_SORT = "course_sort_order";
     private static final String PREF_WORKSPACE_LAYOUT = "workspace_layout";
+    private static final String PREF_TIME_FORMAT_24H = "time_format_24h";
 
-    private static final Executor HTTP_EXECUTOR = createHttpExecutor();
     private static final Object HTTP_CLIENT_LOCK = new Object();
+    private static ThreadPoolExecutor httpExecutor;
     private static volatile HttpClient lazyHttpClient;
 
     private final CalendarRepository repository;
@@ -60,7 +63,15 @@ public class CalendarService {
     private final IcsExporter icsExporter;
 
     public CalendarService(CalendarRepository repository) {
-        this(repository, createSharedParserService(repository));
+        this(repository, createSharedParserService(
+                repository,
+                () -> resolvePreferenceOrEnv(repository, PREF_GEMINI_API_KEY, "GEMINI_API_KEY", "")
+        ));
+    }
+
+    static CalendarService createWithGeminiKeySupplier(CalendarRepository repository,
+                                                       Supplier<String> geminiApiKeySupplier) {
+        return new CalendarService(repository, createSharedParserService(repository, geminiApiKeySupplier));
     }
 
     private CalendarService(CalendarRepository repository, ScheduleParserService parserService) {
@@ -74,7 +85,7 @@ public class CalendarService {
         );
     }
 
-    private static Executor createHttpExecutor() {
+    private static ThreadPoolExecutor createHttpExecutor() {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 1,
                 2,
@@ -98,16 +109,42 @@ public class CalendarService {
         }
         synchronized (HTTP_CLIENT_LOCK) {
             if (lazyHttpClient == null) {
+                if (httpExecutor == null || httpExecutor.isShutdown()) {
+                    httpExecutor = createHttpExecutor();
+                }
                 lazyHttpClient = HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(3))
-                        .executor(HTTP_EXECUTOR)
+                        .executor(httpExecutor)
                         .build();
             }
             return lazyHttpClient;
         }
     }
 
-    private static ScheduleParserService createSharedParserService(CalendarRepository repository) {
+    public static void shutdownHttp() {
+        HttpClient clientToClose;
+        ThreadPoolExecutor executorToClose;
+        synchronized (HTTP_CLIENT_LOCK) {
+            clientToClose = lazyHttpClient;
+            lazyHttpClient = null;
+            executorToClose = httpExecutor;
+            httpExecutor = null;
+        }
+        if (clientToClose != null) {
+            clientToClose.shutdownNow();
+        }
+        if (executorToClose != null) {
+            executorToClose.shutdownNow();
+            try {
+                executorToClose.awaitTermination(2L, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static ScheduleParserService createSharedParserService(CalendarRepository repository,
+                                                                     Supplier<String> geminiApiKeySupplier) {
         return new ScheduleParserService(
                 new RuleParser(),
                 new OllamaProvider(
@@ -116,7 +153,7 @@ public class CalendarService {
                         CalendarService::getOrCreateHttpClient
                 ),
                 new GeminiProvider(
-                        () -> resolvePreferenceOrEnv(repository, PREF_GEMINI_API_KEY, "GEMINI_API_KEY", ""),
+                        geminiApiKeySupplier != null ? geminiApiKeySupplier : () -> "",
                         () -> resolveEnv("GEMINI_MODEL", GeminiProvider.DEFAULT_MODEL),
                         GeminiProvider.DEFAULT_BASE_URL,
                         CalendarService::getOrCreateHttpClient
@@ -469,5 +506,144 @@ public class CalendarService {
         } else {
             repository.savePreference(PREF_WORKSPACE_LAYOUT, layoutJson);
         }
+    }
+
+    public boolean loadUse24HourFormat() {
+        String raw = repository.loadPreference(PREF_TIME_FORMAT_24H, "true");
+        if (raw == null || raw.isBlank()) {
+            return true;
+        }
+        return !"false".equalsIgnoreCase(raw.trim());
+    }
+
+    public void saveUse24HourFormat(boolean use24Hour) {
+        repository.savePreference(PREF_TIME_FORMAT_24H, Boolean.toString(use24Hour));
+    }
+
+    public CompletableFuture<Void> saveUse24HourFormatAsync(boolean use24Hour) {
+        return CompletableFuture.runAsync(() -> saveUse24HourFormat(use24Hour), AppExecutors.ioExecutor());
+    }
+
+    @Override
+    public void close() {
+        repository.close();
+    }
+
+    public void shutdown() {
+        close();
+        shutdownHttp();
+    }
+
+    public CompletableFuture<StorageStats> getStorageStatsAsync() {
+        return CompletableFuture.supplyAsync(this::getStorageStats, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<StorageStats> optimizeAndCompactAsync() {
+        return CompletableFuture.supplyAsync(this::optimizeAndCompact, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<StorageStats> resetCalendarHistoryAndSettingsAsync() {
+        return CompletableFuture.supplyAsync(this::resetCalendarHistoryAndSettings, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Integer> clearPastEventsAsync(LocalDate beforeDate) {
+        return CompletableFuture.supplyAsync(() -> clearPastEvents(beforeDate), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<CalendarEvent> saveManualEventAsync(CalendarEvent event) {
+        return CompletableFuture.supplyAsync(() -> saveManualEvent(event), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> updateEventAsync(CalendarEvent event) {
+        return CompletableFuture.runAsync(() -> updateEvent(event), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> deleteEventAsync(long id) {
+        return CompletableFuture.runAsync(() -> deleteEvent(id), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<RecurringRule> saveRecurringRuleAsync(RecurringRule rule) {
+        return CompletableFuture.supplyAsync(() -> saveRecurringRule(rule), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> updateRecurringRuleAsync(RecurringRule rule) {
+        return CompletableFuture.runAsync(() -> updateRecurringRule(rule), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> deleteRecurringRuleAsync(long id) {
+        return CompletableFuture.runAsync(() -> deleteRecurringRule(id), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<List<CalendarLayer>> findAllCalendarsAsync() {
+        return CompletableFuture.supplyAsync(this::findAllCalendars, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<List<RecurringRule>> findAllRecurringRulesAsync() {
+        return CompletableFuture.supplyAsync(this::findAllRecurringRules, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<List<CalendarEvent>> getVisibleEventsForWeekAsync(LocalDate weekStart) {
+        return CompletableFuture.supplyAsync(() -> {
+            List<CalendarLayer> calendars = findAllCalendars();
+            List<RecurringRule> rules = findAllRecurringRules();
+            return getVisibleEventsForWeek(weekStart, calendars, rules);
+        }, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<List<CalendarEvent>> getVisibleEventsForWeekAsync(LocalDate weekStart,
+                                                                               List<CalendarLayer> calendars,
+                                                                               List<RecurringRule> preloadedRules) {
+        return CompletableFuture.supplyAsync(
+                () -> getVisibleEventsForWeek(weekStart, calendars, preloadedRules),
+                AppExecutors.ioExecutor()
+        );
+    }
+
+    public CompletableFuture<String> loadThemeAsync() {
+        return CompletableFuture.supplyAsync(this::loadTheme, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> saveThemeAsync(String themeId) {
+        return CompletableFuture.runAsync(() -> saveTheme(themeId), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Boolean> hasSavedGeminiApiKeyAsync() {
+        return CompletableFuture.supplyAsync(this::hasSavedGeminiApiKey, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> saveGeminiApiKeyAsync(String apiKey) {
+        return CompletableFuture.runAsync(() -> saveGeminiApiKey(apiKey), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> clearGeminiApiKeyAsync() {
+        return CompletableFuture.runAsync(this::clearGeminiApiKey, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<String> loadOllamaHostAsync() {
+        return CompletableFuture.supplyAsync(this::loadOllamaHost, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<String> loadOllamaModelAsync() {
+        return CompletableFuture.supplyAsync(this::loadOllamaModel, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> saveOllamaSettingsAsync(String host, String model) {
+        return CompletableFuture.runAsync(() -> saveOllamaSettings(host, model), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<String> loadCourseSortOrderAsync() {
+        return CompletableFuture.supplyAsync(this::loadCourseSortOrder, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> saveCourseSortOrderAsync(String sortId) {
+        return CompletableFuture.runAsync(() -> saveCourseSortOrder(sortId), AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<String> loadWorkspaceLayoutAsync() {
+        return CompletableFuture.supplyAsync(this::loadWorkspaceLayout, AppExecutors.ioExecutor());
+    }
+
+    public CompletableFuture<Void> saveWorkspaceLayoutAsync(String layoutJson) {
+        return CompletableFuture.runAsync(() -> saveWorkspaceLayout(layoutJson), AppExecutors.ioExecutor());
     }
 }

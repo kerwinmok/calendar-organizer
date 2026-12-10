@@ -18,12 +18,18 @@ import com.calendarorganizer.scheduler.Scheduler;
 import com.calendarorganizer.storage.CalendarRepository;
 import com.calendarorganizer.storage.DatabaseManager;
 import com.calendarorganizer.storage.StorageStats;
+import com.google.gson.JsonObject;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
@@ -44,11 +50,12 @@ class CalendarServiceTest {
 
     private static final LocalDate MONDAY = LocalDate.of(2026, 11, 16);
 
+    private DatabaseManager db;
     private CalendarService service;
 
     @BeforeEach
     void setUp(@TempDir Path tempDir) {
-        DatabaseManager db = new DatabaseManager(tempDir.resolve("calendar.db"));
+        db = new DatabaseManager(tempDir.resolve("calendar.db"));
         db.initialize();
         CalendarRepository repo = new CalendarRepository(db);
         ScheduleParserService parserService = new ScheduleParserService(
@@ -64,6 +71,16 @@ class CalendarServiceTest {
                 new IcsParser(ZoneId.of("America/Denver")),
                 new IcsExporter()
         );
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (service != null) {
+            service.shutdown();
+        } else if (db != null) {
+            db.close();
+        }
+        AppExecutors.shutdown();
     }
 
     @Test
@@ -183,41 +200,171 @@ class CalendarServiceTest {
 
     @Test
     void persistsAndClearsAiParserPreferences(@TempDir Path tempDir) {
-        DatabaseManager db = new DatabaseManager(tempDir.resolve("ai.db"));
-        db.initialize();
-        CalendarService realService = new CalendarService(new CalendarRepository(db));
+        try (DatabaseManager localDb = new DatabaseManager(tempDir.resolve("ai.db"));
+             CalendarService realService = new CalendarService(new CalendarRepository(localDb))) {
+            localDb.initialize();
 
-        assertFalse(realService.hasSavedGeminiApiKey());
-        realService.saveGeminiApiKey("  sample-key-123  ");
-        assertTrue(realService.hasSavedGeminiApiKey());
+            assertFalse(realService.hasSavedGeminiApiKey());
+            realService.saveGeminiApiKey("  sample-key-123  ");
+            assertTrue(realService.hasSavedGeminiApiKey());
 
-        realService.clearGeminiApiKey();
-        assertFalse(realService.hasSavedGeminiApiKey());
+            realService.clearGeminiApiKey();
+            assertFalse(realService.hasSavedGeminiApiKey());
 
-        realService.saveOllamaSettings("http://127.0.0.1:11435", "qwen2.5");
-        assertEquals("http://127.0.0.1:11435", realService.loadOllamaHost());
-        assertEquals("qwen2.5", realService.loadOllamaModel());
+            realService.saveOllamaSettings("http://127.0.0.1:11435", "qwen2.5");
+            assertEquals("http://127.0.0.1:11435", realService.loadOllamaHost());
+            assertEquals("qwen2.5", realService.loadOllamaModel());
 
-        realService.saveOllamaSettings("", "");
-        assertEquals(OllamaProvider.DEFAULT_MODEL, realService.loadOllamaModel());
+            realService.saveOllamaSettings("", "");
+            assertEquals(OllamaProvider.DEFAULT_MODEL, realService.loadOllamaModel());
 
-        assertEquals("name_asc", realService.loadCourseSortOrder());
-        realService.saveCourseSortOrder("oldest");
-        assertEquals("oldest", realService.loadCourseSortOrder());
+            assertEquals("name_asc", realService.loadCourseSortOrder());
+            realService.saveCourseSortOrder("oldest");
+            assertEquals("oldest", realService.loadCourseSortOrder());
+        }
     }
 
     @Test
     void appliesSentenceInAutoModeOnBackgroundExecutorWithoutDeadlock(@TempDir Path tempDir) throws Exception {
-        DatabaseManager db = new DatabaseManager(tempDir.resolve("deadlock.db"));
-        db.initialize();
-        CalendarService realService = new CalendarService(new CalendarRepository(db));
-        realService.saveOllamaSettings("http://127.0.0.1:1", "llama3.2");
+        try (DatabaseManager localDb = new DatabaseManager(tempDir.resolve("deadlock.db"));
+             CalendarService realService = CalendarService.createWithGeminiKeySupplier(
+                     new CalendarRepository(localDb),
+                     () -> ""
+             )) {
+            localDb.initialize();
+            realService.saveOllamaSettings("http://127.0.0.1:1", "llama3.2");
 
-        CompletableFuture<ApplySentenceResult> future = CompletableFuture.supplyAsync(
-                () -> realService.applySentence("i work mon-thurs 7-6pm", MONDAY, ParserMode.AUTO),
-                CalendarService.backgroundExecutor()
+            CompletableFuture<ApplySentenceResult> future = CompletableFuture.supplyAsync(
+                    () -> realService.applySentence("i work mon-thurs 7-6pm", MONDAY, ParserMode.AUTO),
+                    CalendarService.backgroundExecutor()
+            );
+            try {
+                ApplySentenceResult result = future.get(8, TimeUnit.SECONDS);
+                assertEquals(1, result.getAddedRules());
+                assertEquals("rules", result.getParseResult().getParserUsed());
+                assertEquals(1, realService.findAllRecurringRules().size());
+            } finally {
+                if (!future.isDone()) {
+                    future.cancel(true);
+                }
+                realService.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void shutdownTerminatesHttpClientAndExecutorAndAllowsLazyRecreation(@TempDir Path tempDir) throws Exception {
+        CalendarService.shutdownHttp();
+        waitUntilNoHttpWorkerThreads();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/tags", exchange -> {
+            byte[] body = "{\"models\":[]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.createContext("/api/generate", exchange -> {
+            String innerJson = "{\"events\":[{\"title\":\"Sync\",\"date\":\"2026-11-16\",\"startTime\":\"14:00\",\"endTime\":\"15:00\",\"category\":\"BUSY\"}],\"recurringRules\":[],\"goals\":[]}";
+            JsonObject wrapper = new JsonObject();
+            wrapper.addProperty("response", innerJson);
+            byte[] body = wrapper.toString().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+        try {
+            String hostUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            try (DatabaseManager localDb = new DatabaseManager(tempDir.resolve("http-lazy.db"));
+                 CalendarService realService = new CalendarService(new CalendarRepository(localDb))) {
+                localDb.initialize();
+                assertFalse(hasLiveThreadPrefix("calendar-http-worker"));
+
+                realService.saveOllamaSettings(hostUrl, "llama3.2");
+                ApplySentenceResult first = realService.applySentence("sync at 2pm", MONDAY, ParserMode.OLLAMA);
+                assertEquals(1, first.getAddedEvents());
+                assertTrue(hasLiveThreadPrefix("calendar-http-worker"));
+
+                realService.shutdown();
+                waitUntilNoHttpWorkerThreads();
+                assertFalse(hasLiveThreadPrefix("calendar-http-worker"));
+
+                ApplySentenceResult second = realService.applySentence("sync at 2pm", MONDAY, ParserMode.OLLAMA);
+                assertEquals(1, second.getAddedEvents());
+            }
+        } finally {
+            server.stop(0);
+            CalendarService.shutdownHttp();
+        }
+    }
+
+    @Test
+    void executesAsyncPersistenceHelpersOnIoExecutor() throws Exception {
+        CalendarEvent saved = service.saveManualEventAsync(CalendarEvent.create(
+                "Async Study",
+                LocalDateTime.of(2026, 11, 18, 9, 0),
+                LocalDateTime.of(2026, 11, 18, 10, 0),
+                EventCategory.STUDY,
+                EventSource.MANUAL
+        )).get(5, TimeUnit.SECONDS);
+        assertTrue(saved.getId() > 0L);
+
+        CalendarEvent updated = new CalendarEvent(
+                saved.getId(),
+                saved.getUid(),
+                "Async Study Updated",
+                saved.getStartTime(),
+                saved.getEndTime(),
+                EventCategory.STUDY,
+                EventSource.MANUAL,
+                "Updated"
         );
-        ApplySentenceResult result = future.get(8, TimeUnit.SECONDS);
-        assertEquals(1, result.getAddedRules());
+        service.updateEventAsync(updated).get(5, TimeUnit.SECONDS);
+
+        List<CalendarEvent> visible = service.getVisibleEventsForWeekAsync(MONDAY).get(5, TimeUnit.SECONDS);
+        assertEquals(1, visible.size());
+        assertEquals("Async Study Updated", visible.get(0).getTitle());
+
+        service.saveThemeAsync("paper").get(5, TimeUnit.SECONDS);
+        assertEquals("paper", service.loadThemeAsync().get(5, TimeUnit.SECONDS));
+
+        service.saveOllamaSettingsAsync("http://127.0.0.1:11434", "llama3.2").get(5, TimeUnit.SECONDS);
+        assertEquals("http://127.0.0.1:11434", service.loadOllamaHostAsync().get(5, TimeUnit.SECONDS));
+        assertEquals("llama3.2", service.loadOllamaModelAsync().get(5, TimeUnit.SECONDS));
+
+        StorageStats stats = service.getStorageStatsAsync().get(5, TimeUnit.SECONDS);
+        assertEquals(1, stats.getEventCount());
+
+        service.deleteEventAsync(saved.getId()).get(5, TimeUnit.SECONDS);
+        assertEquals(0, service.optimizeAndCompactAsync().get(5, TimeUnit.SECONDS).getEventCount());
+    }
+
+    @Test
+    void loadsDefaultsAndPersistsTimeFormatPreference() {
+        assertTrue(service.loadUse24HourFormat());
+        service.saveUse24HourFormat(false);
+        assertFalse(service.loadUse24HourFormat());
+        service.saveUse24HourFormat(true);
+        assertTrue(service.loadUse24HourFormat());
+    }
+
+    private static void waitUntilNoHttpWorkerThreads() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline && hasLiveThreadPrefix("calendar-http-worker")) {
+            Thread.sleep(20);
+        }
+    }
+
+    private static boolean hasLiveThreadPrefix(String prefix) {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.isAlive() && thread.getName().startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

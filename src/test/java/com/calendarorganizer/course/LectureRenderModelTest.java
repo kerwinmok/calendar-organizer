@@ -10,10 +10,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LectureRenderModelTest {
@@ -76,6 +80,119 @@ class LectureRenderModelTest {
         assertEquals(LectureRenderModel.EntryKind.FILE_HEADER, built.getEntries().get(0).getEntryKind());
         assertEquals(LectureRenderModel.EntryKind.PDF_PAGE, built.getEntries().get(1).getEntryKind());
         assertEquals(LectureRenderModel.EntryKind.TEXT_DOC, built.getEntries().get(built.getEntries().size() - 1).getEntryKind());
+    }
+
+    @Test
+    void lazyBuildDefersUnrequestedPdfAndPptxAndSupportsExpandOnDemand(@TempDir Path tempDir) throws IOException {
+        CourseManager manager = new CourseManager(tempDir);
+        Course course = manager.createCourse("CMPT 301");
+
+        CourseItem pdf1 = manager.importExternalFile(course, CourseSection.LECTURES,
+                createSamplePdf(tempDir.resolve("a-first.pdf"), 3));
+        CourseItem pdf2 = manager.importExternalFile(course, CourseSection.LECTURES,
+                createSamplePdf(tempDir.resolve("b-second.pdf"), 2));
+        CourseItem pptx = manager.importExternalFile(course, CourseSection.LECTURES,
+                createSamplePptx(tempDir.resolve("c-slides.pptx"), List.of("Slide A", "Slide B")));
+        CourseItem note = manager.createItem(course, CourseSection.NOTES, "d-note", "# Note");
+
+        List<CourseItem> items = List.of(pdf1, pdf2, pptx, note);
+        List<LectureRenderModel.RenderLoadProgress> progressEvents = new ArrayList<>();
+        LectureRenderModel.RenderBuildResult lazy = LectureRenderModel.buildLazyEntriesForItems(
+                items,
+                previewer,
+                pdf1,
+                p -> progressEvents.add(p),
+                () -> false
+        );
+
+        assertFalse(lazy.isCancelled());
+        assertEquals(4, lazy.getPickerItems().size());
+        assertEquals(6, lazy.getTotalContentUnits()); // 3 pdf1 pages + 1 deferred pdf2 + 1 deferred pptx + 1 md
+        assertFalse(progressEvents.isEmpty());
+        assertEquals(4, progressEvents.get(progressEvents.size() - 1).completedUnits());
+
+        long deferredCount = lazy.getEntries().stream()
+                .filter(e -> e.getEntryKind() == LectureRenderModel.EntryKind.DEFERRED_FILE)
+                .count();
+        assertEquals(2, deferredCount);
+
+        List<LectureRenderModel.RenderEntry> expandedPdf2 = LectureRenderModel.expandItemEntries(pdf2, previewer, () -> false);
+        assertEquals(2, expandedPdf2.size());
+        assertTrue(expandedPdf2.stream().allMatch(e -> e.getEntryKind() == LectureRenderModel.EntryKind.PDF_PAGE));
+
+        List<LectureRenderModel.RenderEntry> expandedPptx = LectureRenderModel.expandItemEntries(pptx, previewer, () -> false);
+        assertEquals(2, expandedPptx.size());
+        assertTrue(expandedPptx.stream().allMatch(e -> e.getEntryKind() == LectureRenderModel.EntryKind.PPTX_SLIDE));
+        assertTrue(expandedPptx.stream().allMatch(e -> e.getDetailText() == null));
+    }
+
+    @Test
+    void lazyBuildReportsIncrementalProgressAndStopsOnCancellation(@TempDir Path tempDir) throws IOException {
+        CourseManager manager = new CourseManager(tempDir);
+        Course course = manager.createCourse("CMPT 401");
+
+        CourseItem item1 = manager.createItem(course, CourseSection.LECTURES, "note1", "1");
+        CourseItem item2 = manager.createItem(course, CourseSection.LECTURES, "note2", "2");
+        CourseItem item3 = manager.createItem(course, CourseSection.LECTURES, "note3", "3");
+        CourseItem item4 = manager.createItem(course, CourseSection.LECTURES, "note4", "4");
+
+        List<CourseItem> items = List.of(item1, item2, item3, item4);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<Integer> completedSteps = new ArrayList<>();
+
+        LectureRenderModel.RenderBuildResult result = LectureRenderModel.buildLazyEntriesForItems(
+                items,
+                previewer,
+                item1,
+                (completed, total) -> {
+                    completedSteps.add(completed);
+                    if (completed >= 2) {
+                        cancelled.set(true);
+                    }
+                },
+                cancelled::get
+        );
+
+        assertTrue(result.isCancelled());
+        assertTrue(result.getEntries().isEmpty());
+        assertEquals(List.of(0, 1, 2), completedSteps);
+    }
+
+    @Test
+    void staleExpectedPdfGenerationAbortsLazyBuildAndExpandWithoutCaching(@TempDir Path tempDir) throws Exception {
+        CourseManager manager = new CourseManager(tempDir);
+        Course course = manager.createCourse("CMPT 499");
+        CourseItem pdfItem = manager.importExternalFile(
+                course,
+                CourseSection.LECTURES,
+                createSamplePdf(tempDir.resolve("stale.pdf"), 3)
+        );
+
+        long staleGen = previewer.getPdfRenderService().getRenderGeneration();
+        previewer.clearPdfMemoryAsync().get(5, TimeUnit.SECONDS);
+
+        LectureRenderModel.RenderBuildResult buildResult = LectureRenderModel.buildLazyEntriesForItems(
+                List.of(pdfItem),
+                previewer,
+                pdfItem,
+                staleGen,
+                null,
+                () -> false
+        );
+        assertTrue(buildResult.isCancelled());
+        assertTrue(buildResult.getEntries().isEmpty());
+        assertEquals(0, previewer.getPdfRenderService().getMetadataCacheCount());
+        assertEquals(0, previewer.getPdfRenderService().getOpenDocsCount());
+
+        List<LectureRenderModel.RenderEntry> expanded = LectureRenderModel.expandItemEntries(
+                pdfItem,
+                previewer,
+                staleGen,
+                () -> false
+        );
+        assertTrue(expanded.isEmpty());
+        assertEquals(0, previewer.getPdfRenderService().getMetadataCacheCount());
+        assertEquals(0, previewer.getPdfRenderService().getOpenDocsCount());
     }
 
     private Path createSamplePdf(Path target, int pages) throws IOException {

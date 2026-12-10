@@ -1,6 +1,8 @@
 package com.calendarorganizer.storage;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,24 +13,146 @@ import java.sql.Statement;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
-public class DatabaseManager {
+public class DatabaseManager implements AutoCloseable {
 
     private final Path dbPath;
+    private final ReentrantLock connectionLock = new ReentrantLock();
+    private final AtomicLong physicalOpenCount = new AtomicLong(0L);
+    private Connection cachedConnection;
 
     public DatabaseManager(Path dbPath) {
         this.dbPath = dbPath;
     }
 
     public Connection openConnection() throws SQLException {
+        connectionLock.lock();
+        try {
+            Connection physical = ensureOpenConnectionLocked();
+            return wrapLeasedConnection(physical);
+        } catch (Throwable ex) {
+            connectionLock.unlock();
+            throw ex;
+        }
+    }
+
+    private Connection ensureOpenConnectionLocked() throws SQLException {
+        if (cachedConnection != null && !cachedConnection.isClosed()) {
+            return cachedConnection;
+        }
         ensureParentDir();
-        Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath.toAbsolutePath());
+        Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath.toAbsolutePath().normalize());
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("PRAGMA cache_size = -1000");
             stmt.execute("PRAGMA temp_store = MEMORY");
             stmt.execute("PRAGMA busy_timeout = 3000");
+            stmt.execute("PRAGMA synchronous = NORMAL");
+        } catch (SQLException ex) {
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+            }
+            throw ex;
         }
+        cachedConnection = conn;
+        physicalOpenCount.incrementAndGet();
         return conn;
+    }
+
+    private Connection wrapLeasedConnection(Connection physicalConn) {
+        AtomicBoolean leaseClosed = new AtomicBoolean(false);
+        return (Connection) Proxy.newProxyInstance(
+                DatabaseManager.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    int paramCount = method.getParameterCount();
+                    if (method.getDeclaringClass() == Object.class) {
+                        if ("equals".equals(name) && paramCount == 1) {
+                            return proxy == args[0];
+                        }
+                        if ("hashCode".equals(name) && paramCount == 0) {
+                            return System.identityHashCode(proxy);
+                        }
+                        if ("toString".equals(name) && paramCount == 0) {
+                            return "LeasedConnection[" + dbPath + ", closed=" + leaseClosed.get() + "]";
+                        }
+                    }
+                    if ("close".equals(name) && paramCount == 0) {
+                        if (leaseClosed.compareAndSet(false, true)) {
+                            try {
+                                if (connectionLock.getHoldCount() == 1
+                                        && !physicalConn.isClosed()
+                                        && !physicalConn.getAutoCommit()) {
+                                    try {
+                                        physicalConn.rollback();
+                                    } catch (SQLException ignored) {
+                                    }
+                                    try {
+                                        physicalConn.setAutoCommit(true);
+                                    } catch (SQLException ignored) {
+                                    }
+                                }
+                            } finally {
+                                connectionLock.unlock();
+                            }
+                        }
+                        return null;
+                    }
+                    if ("isClosed".equals(name) && paramCount == 0) {
+                        return leaseClosed.get() || physicalConn.isClosed();
+                    }
+                    if (leaseClosed.get()) {
+                        throw new SQLException("Connection lease is closed");
+                    }
+                    try {
+                        return method.invoke(physicalConn, args);
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+                }
+        );
+    }
+
+    public boolean isConnectionOpen() {
+        connectionLock.lock();
+        try {
+            return cachedConnection != null && !cachedConnection.isClosed();
+        } catch (SQLException ex) {
+            return false;
+        } finally {
+            connectionLock.unlock();
+        }
+    }
+
+    public long getPhysicalOpenCount() {
+        return physicalOpenCount.get();
+    }
+
+    @Override
+    public void close() {
+        connectionLock.lock();
+        try {
+            if (cachedConnection != null) {
+                try {
+                    if (!cachedConnection.isClosed()) {
+                        try (Statement stmt = cachedConnection.createStatement()) {
+                            stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                        } catch (SQLException ignored) {
+                        }
+                        cachedConnection.close();
+                    }
+                } catch (SQLException ignored) {
+                } finally {
+                    cachedConnection = null;
+                }
+            }
+        } finally {
+            connectionLock.unlock();
+        }
     }
 
     public void initialize() {
