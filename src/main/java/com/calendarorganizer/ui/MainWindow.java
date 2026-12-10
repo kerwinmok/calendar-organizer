@@ -9,9 +9,13 @@ import com.calendarorganizer.llm.ParserMode;
 import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.CalendarService;
 import com.calendarorganizer.storage.StorageStats;
+import javafx.animation.FadeTransition;
+import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.collections.ListChangeListener;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
@@ -19,6 +23,7 @@ import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.BorderPane;
@@ -26,25 +31,33 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
+import javafx.scene.paint.Color;
+import javafx.stage.Modality;
+import javafx.stage.PopupWindow;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 import javafx.util.Duration;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class MainWindow extends BorderPane {
 
     private enum ViewMode {
         CALENDAR,
-        COURSES,
-        WORKSPACE
+        COURSES
     }
+
+    private static final double MIN_WIDTH_FOR_COURSE_RAIL_WITH_RENDER = 960.0;
 
     private final CalendarService calendarService;
     private final CourseManager courseManager;
     private final CourseExporter courseExporter;
     private final CalendarTabView calendarTabView;
     private CourseTabView courseTabView;
-    private StudyWorkspaceView studyWorkspaceView;
     private CourseFilePreviewer sharedPreviewer;
     private LectureRenderPane lectureRenderPane;
     private final AtomicLong statsRequestSeq = new AtomicLong(0L);
@@ -57,7 +70,6 @@ public class MainWindow extends BorderPane {
     private final Button sidebarToggleBtn = new Button("Panel");
     private final Button calendarNavBtn = new Button("Calendar");
     private final Button coursesNavBtn = new Button("Courses");
-    private final Button workspaceNavBtn = new Button("Workspace");
 
     private final TextField sentenceField = new TextField();
     private final ComboBox<ParserMode> parserModeBox = new ComboBox<>();
@@ -71,29 +83,39 @@ public class MainWindow extends BorderPane {
     private final HBox calendarActionsBox;
 
     private final Button renderCourseBtn = new Button("Render");
-    private final Button exportCourseBtn = new Button("Export Course");
-    private final Button exportAllBtn = new Button("Export All");
+    private final Button closeRenderBtn = new Button("Close Render");
+    private final MenuButton exportMenuBtn = new MenuButton("Export");
+    private final MenuItem exportCourseItem = new MenuItem("Export Course...");
+    private final MenuItem exportAllItem = new MenuItem("Export All...");
     private final HBox courseActionsBox;
 
-    private final Label weekLabel = new Label();
-    private final HBox calendarBottomLeft;
     private final Label coursePathBottomLabel = new Label();
-    private final Label workspaceBottomLabel = new Label("Split workspace · drag dividers, swap pane types, press F11 for Full Screen");
 
     private final Label statusLabel = new Label("Ready.");
     private final Label statsPill = new Label();
 
     private UiTheme activeTheme;
+    private boolean use24HourFormat;
     private final WindowsThemeDetector themeDetector;
     private volatile boolean systemDarkMode;
     private SettingsDialog openSettingsDialog;
     private ViewMode activeMode = ViewMode.CALENDAR;
     private double savedSplitDivider = 0.50;
     private boolean renderFullScreen;
-    private boolean workspaceFullScreen;
+    private boolean appFullScreen;
     private boolean preFullScreenMaximized;
     private boolean fullScreenListenerAttached;
+    private boolean restoreCourseRailOnRenderClose;
+    private boolean suppressingRailSync;
+    private volatile boolean shuttingDown;
+    private volatile boolean shutdownCompleted;
     private final PauseTransition titleBarAfterFullScreen = new PauseTransition(Duration.millis(140));
+    private final PauseTransition fullScreenVerify = new PauseTransition(Duration.millis(100));
+    private final Tooltip sidebarToggleTooltip = new Tooltip("Toggle side panel");
+    private final FadeTransition viewSwitchFade = new FadeTransition(Duration.millis(120));
+    private final FadeTransition renderRevealFade = new FadeTransition(Duration.millis(140));
+    private final FadeTransition panelPulseFade = new FadeTransition(Duration.millis(150));
+    private final ListChangeListener<Window> popupThemeSyncListener = change -> syncPopupThemes(getResolvedTheme());
 
     public MainWindow(CalendarService calendarService,
                       CourseManager courseManager,
@@ -103,19 +125,42 @@ public class MainWindow extends BorderPane {
         this.courseExporter = courseExporter;
         this.calendarTabView = new CalendarTabView(calendarService);
         this.activeTheme = UiTheme.fromId(calendarService.loadTheme());
+        this.use24HourFormat = calendarService.loadUse24HourFormat();
+        this.calendarTabView.setUse24HourFormat(this.use24HourFormat);
         this.themeDetector = new WindowsThemeDetector(this::handleSystemThemeChanged);
         this.systemDarkMode = themeDetector.isDarkMode();
-        this.themeDetector.start();
 
         this.calendarCommandBox = buildCalendarCommandBox();
         this.courseCommandBox = buildCourseCommandBox();
         this.calendarActionsBox = buildCalendarActionsBox();
         this.courseActionsBox = buildCourseActionsBox();
-        this.calendarBottomLeft = buildCalendarBottomLeft();
 
         this.calendarTabView.setOnStatusChanged(this::updateStatus);
         this.calendarTabView.setOnDataChanged(this::refreshFooter);
+        this.calendarTabView.setOnInspectorVisibilityChanged(visible -> {
+            if (visible && isRenderPaneOpen()) {
+                this.calendarTabView.setInspectorVisible(false);
+                return;
+            }
+            syncTopBarControlStates();
+        });
         this.titleBarAfterFullScreen.setOnFinished(e -> applyNativeTitleBar());
+        this.fullScreenVerify.setOnFinished(e -> verifyStageFullScreen());
+        widthProperty().addListener((obs, oldW, newW) -> {
+            if (shuttingDown) {
+                return;
+            }
+            if (isRenderPaneOpen() && activeMode == ViewMode.COURSES && courseTabView != null) {
+                if (isCourseRailSuppressedByRender() && courseTabView.isRailVisible()) {
+                    collapseCourseRailForRender();
+                }
+                syncTopBarControlStates();
+            }
+            if (oldW.doubleValue() > 0.0 && newW.doubleValue() < oldW.doubleValue() && isRenderPaneOpen()) {
+                rebalanceRenderSplitOnShrink();
+                Platform.runLater(this::rebalanceRenderSplitOnShrink);
+            }
+        });
 
         this.topBar = buildTopBar();
         this.bottomBar = buildBottomBar();
@@ -130,52 +175,24 @@ public class MainWindow extends BorderPane {
                 if (isRenderPaneOpen()) {
                     setRenderFullScreen(!renderFullScreen);
                     ev.consume();
-                } else if (activeMode == ViewMode.WORKSPACE && studyWorkspaceView != null) {
-                    setWorkspaceFullScreen(!workspaceFullScreen);
+                } else {
+                    setAppFullScreen(!appFullScreen);
                     ev.consume();
                 }
             } else if (ev.getCode() == KeyCode.ESCAPE) {
                 if (renderFullScreen) {
                     setRenderFullScreen(false);
                     ev.consume();
-                } else if (workspaceFullScreen) {
-                    setWorkspaceFullScreen(false);
+                } else if (appFullScreen) {
+                    setAppFullScreen(false);
                     ev.consume();
                 }
             }
         });
 
         applyTheme(activeTheme);
+        Window.getWindows().addListener(popupThemeSyncListener);
         switchToCalendar();
-    }
-
-    private StudyWorkspaceView ensureStudyWorkspaceView() {
-        if (studyWorkspaceView == null) {
-            CourseFilePreviewer previewer = ensureSharedPreviewer();
-            String savedLayout = calendarService.loadWorkspaceLayout();
-            StudyWorkspaceView view = new StudyWorkspaceView(
-                    courseManager,
-                    previewer,
-                    calendarService,
-                    savedLayout,
-                    () -> {
-                        if (courseTabView != null) {
-                            return courseTabView.getSelectedCourse();
-                        }
-                        return null;
-                    },
-                    json -> AppExecutors.ioExecutor().execute(() -> calendarService.saveWorkspaceLayout(json))
-            );
-            view.setActiveTheme(getResolvedTheme());
-            view.setOnFullScreenToggle(this::setWorkspaceFullScreen);
-            view.setOnStatusChanged(this::updateStatus);
-            view.setOnCalendarDataChanged(() -> {
-                calendarTabView.refreshView();
-                refreshFooter();
-            });
-            this.studyWorkspaceView = view;
-        }
-        return studyWorkspaceView;
     }
 
     private CourseFilePreviewer ensureSharedPreviewer() {
@@ -196,42 +213,94 @@ public class MainWindow extends BorderPane {
             view.setOnStatusChanged(this::updateStatus);
             view.setOnStateChanged(this::refreshCourseFooterUi);
             view.setOnRenderRequested(this::toggleRenderPane);
-            view.setOnSortOrderChanged(order ->
-                    AppExecutors.ioExecutor().execute(() -> calendarService.saveCourseSortOrder(order.getId())));
+            view.setOnRailVisibilityChanged(visible -> {
+                if (visible && isCourseRailSuppressedByRender()) {
+                    collapseCourseRailForRender();
+                    syncTopBarControlStates();
+                    return;
+                }
+                if (!suppressingRailSync) {
+                    restoreCourseRailOnRenderClose = false;
+                }
+                syncTopBarControlStates();
+            });
+            view.setOnActiveCourseDeleted(deletedCourse -> {
+                if (isRenderPaneOpen()
+                        && lectureRenderPane != null
+                        && deletedCourse != null
+                        && deletedCourse.equals(lectureRenderPane.getCurrentCourse())) {
+                    closeRenderPane();
+                }
+            });
+            view.setOnSortOrderChanged(order -> {
+                if (!shuttingDown) {
+                    AppExecutors.ioExecutor().execute(() -> {
+                        if (!shuttingDown) {
+                            calendarService.saveCourseSortOrder(order.getId());
+                        }
+                    });
+                }
+            });
             String filter = courseSearchField.getText();
             if (filter != null && !filter.isBlank()) {
                 view.setFilterText(filter);
             }
             this.courseTabView = view;
+            UiTheme.applyToRoot(view, getResolvedTheme());
             AppExecutors.ioExecutor().execute(() -> {
-                CourseSortOrder savedOrder = CourseSortOrder.fromId(calendarService.loadCourseSortOrder());
-                Platform.runLater(() -> {
-                    if (courseTabView == view) {
-                        view.setSortOrder(savedOrder);
-                    }
-                });
+                if (shuttingDown) {
+                    return;
+                }
+                try {
+                    CourseSortOrder savedOrder = CourseSortOrder.fromId(calendarService.loadCourseSortOrder());
+                    Platform.runLater(() -> {
+                        if (!shuttingDown && courseTabView == view) {
+                            view.setSortOrder(savedOrder);
+                        }
+                    });
+                } catch (Exception ignored) {
+                }
             });
         }
         return courseTabView;
     }
 
     private HBox buildTopBar() {
+        sidebarToggleBtn.setId("sidebarToggleBtn");
+        sidebarToggleBtn.setMinWidth(Region.USE_PREF_SIZE);
+        sidebarToggleBtn.setTooltip(sidebarToggleTooltip);
         sidebarToggleBtn.setOnAction(e -> {
             if (activeMode == ViewMode.CALENDAR) {
+                if (isRenderPaneOpen()) {
+                    calendarTabView.setInspectorVisible(false);
+                    updateStatus("Close Render to open the Calendar panel.");
+                    syncTopBarControlStates();
+                    pulseSuppressedCue();
+                    return;
+                }
                 calendarTabView.toggleInspector();
             } else if (activeMode == ViewMode.COURSES && courseTabView != null) {
+                if (isCourseRailSuppressedByRender()) {
+                    collapseCourseRailForRender();
+                    updateStatus("Close Render to open the Courses panel.");
+                    syncTopBarControlStates();
+                    pulseSuppressedCue();
+                    return;
+                }
                 courseTabView.toggleRail();
             }
         });
 
+        calendarNavBtn.setId("navCalendarBtn");
+        coursesNavBtn.setId("navCoursesBtn");
+        calendarNavBtn.setMinWidth(Region.USE_PREF_SIZE);
+        coursesNavBtn.setMinWidth(Region.USE_PREF_SIZE);
         calendarNavBtn.getStyleClass().add("lc-segment");
         coursesNavBtn.getStyleClass().add("lc-segment");
-        workspaceNavBtn.getStyleClass().add("lc-segment");
         calendarNavBtn.setOnAction(e -> switchToCalendar());
         coursesNavBtn.setOnAction(e -> switchToCourses());
-        workspaceNavBtn.setOnAction(e -> switchToWorkspace());
 
-        HBox navGroup = new HBox(2, calendarNavBtn, coursesNavBtn, workspaceNavBtn);
+        HBox navGroup = new HBox(2, calendarNavBtn, coursesNavBtn);
         navGroup.getStyleClass().add("lc-segment-group");
 
         HBox leftCluster = new HBox(8, sidebarToggleBtn, navGroup);
@@ -242,21 +311,31 @@ public class MainWindow extends BorderPane {
         Region rightSpacer = new Region();
         HBox.setHgrow(rightSpacer, Priority.ALWAYS);
 
+        closeRenderBtn.setId("closeRenderBtn");
+        closeRenderBtn.getStyleClass().add("lc-render-pill");
+        closeRenderBtn.setMinWidth(Region.USE_PREF_SIZE);
+        closeRenderBtn.setVisible(false);
+        closeRenderBtn.setManaged(false);
+        closeRenderBtn.setOnAction(e -> closeRenderPane());
+
         Button settingsBtn = new Button("Settings");
+        settingsBtn.setId("settingsBtn");
+        settingsBtn.setMinWidth(Region.USE_PREF_SIZE);
         settingsBtn.setOnAction(e -> openSettingsDialog());
 
-        HBox rightCluster = new HBox(8, calendarActionsBox, courseActionsBox, settingsBtn);
+        HBox rightCluster = new HBox(8, closeRenderBtn, calendarActionsBox, courseActionsBox, settingsBtn);
         rightCluster.setAlignment(Pos.CENTER_RIGHT);
 
-        HBox topBar = new HBox(10, leftCluster, leftSpacer, calendarCommandBox, courseCommandBox, rightSpacer, rightCluster);
+        HBox topBar = new HBox(8, leftCluster, leftSpacer, calendarCommandBox, courseCommandBox, rightSpacer, rightCluster);
         topBar.getStyleClass().add("lc-topbar");
         topBar.setAlignment(Pos.CENTER_LEFT);
         return topBar;
     }
 
     private HBox buildCalendarCommandBox() {
-        sentenceField.setPromptText("Ask Gemini to add/schedule: \"work mon-thurs 7-6pm\" or \"study 2h tomorrow evening\"");
+        sentenceField.setPromptText("Add or schedule with natural language...");
         sentenceField.getStyleClass().add("lc-command-field");
+        sentenceField.setMinWidth(80);
         sentenceField.setPrefWidth(420);
         sentenceField.setMaxWidth(540);
         HBox.setHgrow(sentenceField, Priority.ALWAYS);
@@ -266,6 +345,7 @@ public class MainWindow extends BorderPane {
         parserModeBox.setValue(ParserMode.AUTO);
 
         addSentenceBtn.getStyleClass().add("lc-btn-primary");
+        addSentenceBtn.setMinWidth(Region.USE_PREF_SIZE);
         addSentenceBtn.setOnAction(e -> submitSentence());
 
         HBox box = new HBox(6, sentenceField, parserModeBox, addSentenceBtn);
@@ -277,6 +357,7 @@ public class MainWindow extends BorderPane {
     private HBox buildCourseCommandBox() {
         courseSearchField.setPromptText("Filter courses (e.g. CMPT 201)...");
         courseSearchField.getStyleClass().add("lc-command-field");
+        courseSearchField.setMinWidth(80);
         courseSearchField.setPrefWidth(340);
         courseSearchField.setMaxWidth(440);
         courseSearchField.textProperty().addListener((obs, oldVal, newVal) -> {
@@ -293,6 +374,7 @@ public class MainWindow extends BorderPane {
 
     private HBox buildCalendarActionsBox() {
         Button newEventBtn = new Button("+ Event");
+        newEventBtn.setMinWidth(Region.USE_PREF_SIZE);
         newEventBtn.setOnAction(e -> calendarTabView.openNewEventDialogDefault());
 
         MenuItem importFileItem = new MenuItem("Import .ics File...");
@@ -302,6 +384,7 @@ public class MainWindow extends BorderPane {
         MenuItem exportIcsItem = new MenuItem("Export .ics...");
         exportIcsItem.setOnAction(e -> calendarTabView.exportIcsFile());
         icsMenuBtn.getItems().setAll(importFileItem, pasteIcsItem, exportIcsItem);
+        icsMenuBtn.setMinWidth(Region.USE_PREF_SIZE);
 
         HBox box = new HBox(6, newEventBtn, icsMenuBtn);
         box.setAlignment(Pos.CENTER_RIGHT);
@@ -309,59 +392,45 @@ public class MainWindow extends BorderPane {
     }
 
     private HBox buildCourseActionsBox() {
+        renderCourseBtn.setId("renderCourseBtn");
         renderCourseBtn.getStyleClass().add("lc-btn-primary");
         renderCourseBtn.setMinWidth(Region.USE_PREF_SIZE);
         renderCourseBtn.setDisable(true);
         renderCourseBtn.setOnAction(e -> toggleRenderPane());
 
-        exportCourseBtn.setOnAction(e -> {
+        exportCourseItem.setOnAction(e -> {
             if (courseTabView != null) {
                 courseTabView.exportSelectedCourse();
             }
         });
-        exportAllBtn.setOnAction(e -> {
+        exportAllItem.setOnAction(e -> {
             if (courseTabView != null) {
                 courseTabView.exportAllCourses();
             }
         });
+        exportMenuBtn.getItems().setAll(exportCourseItem, exportAllItem);
+        exportMenuBtn.setMinWidth(Region.USE_PREF_SIZE);
 
-        HBox box = new HBox(6, renderCourseBtn, exportCourseBtn, exportAllBtn);
+        HBox box = new HBox(6, renderCourseBtn, exportMenuBtn);
         box.setAlignment(Pos.CENTER_RIGHT);
-        return box;
-    }
-
-    private HBox buildCalendarBottomLeft() {
-        Button prevBtn = new Button("<");
-        prevBtn.setOnAction(e -> calendarTabView.shiftWeek(-1));
-        Button todayBtn = new Button("Today");
-        todayBtn.setOnAction(e -> calendarTabView.goToday());
-        Button nextBtn = new Button(">");
-        nextBtn.setOnAction(e -> calendarTabView.shiftWeek(1));
-
-        weekLabel.getStyleClass().add("section-heading");
-        HBox box = new HBox(6, prevBtn, todayBtn, nextBtn, weekLabel);
-        box.setAlignment(Pos.CENTER_LEFT);
         return box;
     }
 
     private HBox buildBottomBar() {
         coursePathBottomLabel.getStyleClass().add("dim-label");
-        workspaceBottomLabel.getStyleClass().add("dim-label");
+        coursePathBottomLabel.setMinWidth(0);
         statusLabel.getStyleClass().add("status-label");
+        statusLabel.setMinWidth(0);
         statsPill.getStyleClass().add("stats-pill");
+        statsPill.setMinWidth(Region.USE_PREF_SIZE);
 
-        Region spacerLeft = new Region();
-        HBox.setHgrow(spacerLeft, Priority.ALWAYS);
-        Region spacerRight = new Region();
-        HBox.setHgrow(spacerRight, Priority.ALWAYS);
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
 
         HBox bottomBar = new HBox(10,
-                calendarBottomLeft,
-                coursePathBottomLabel,
-                workspaceBottomLabel,
-                spacerLeft,
                 statusLabel,
-                spacerRight,
+                spacer,
+                coursePathBottomLabel,
                 statsPill);
         bottomBar.getStyleClass().add("lc-bottombar");
         bottomBar.setAlignment(Pos.CENTER_LEFT);
@@ -369,65 +438,106 @@ public class MainWindow extends BorderPane {
     }
 
     private void switchToCalendar() {
-        exitAnyFullScreen();
-        if (activeMode == ViewMode.WORKSPACE && studyWorkspaceView != null) {
-            studyWorkspaceView.onTabDeactivated();
+        if (shuttingDown) {
+            return;
         }
+        exitAnyFullScreen();
         activeMode = ViewMode.CALENDAR;
         if (courseTabView != null) {
             courseTabView.flushPendingEdits();
             courseTabView.releaseTransientCaches(!isRenderPaneOpen());
         }
+        boolean renderOpen = isRenderPaneOpen();
+        calendarTabView.setExternalSidePanelActive(renderOpen);
+        if (renderOpen) {
+            calendarTabView.setInspectorVisible(false);
+        }
         mainContentHost.getChildren().setAll(calendarTabView);
+        playSubtleRevealFade(viewSwitchFade, calendarTabView, 0.92, 1.0);
         updateModeVisibility();
         statusLabel.setText(calendarTabView.getLastStatus());
         refreshFooter();
     }
 
     private void switchToCourses() {
-        exitAnyFullScreen();
-        if (activeMode == ViewMode.WORKSPACE && studyWorkspaceView != null) {
-            studyWorkspaceView.onTabDeactivated();
+        if (shuttingDown) {
+            return;
         }
+        exitAnyFullScreen();
         activeMode = ViewMode.COURSES;
         CourseTabView view = ensureCourseTabView();
+        if (isCourseRailSuppressedByRender() && view.isRailVisible()) {
+            collapseCourseRailForRender();
+        }
         mainContentHost.getChildren().setAll(view);
+        playSubtleRevealFade(viewSwitchFade, view, 0.92, 1.0);
+        view.syncWithDiskOnTabActivated();
         view.ensureActivePreviewLoaded();
         updateModeVisibility();
         statusLabel.setText(view.getLastStatus());
         refreshCourseFooterUi();
     }
 
-    private void switchToWorkspace() {
-        exitAnyFullScreen();
-        if (courseTabView != null) {
-            courseTabView.flushPendingEdits();
-            courseTabView.releaseTransientCaches(true);
-        }
-        activeMode = ViewMode.WORKSPACE;
-        StudyWorkspaceView view = ensureStudyWorkspaceView();
-        mainContentHost.getChildren().setAll(view);
-        if (isRenderPaneOpen()) {
-            closeRenderPane();
-        }
-        view.onTabActivated();
-        updateModeVisibility();
-        statusLabel.setText("Study Workspace ready.");
-        refreshFooter();
-    }
-
     private void exitAnyFullScreen() {
         if (renderFullScreen) {
             setRenderFullScreen(false);
         }
-        if (workspaceFullScreen) {
-            setWorkspaceFullScreen(false);
+        if (appFullScreen) {
+            setAppFullScreen(false);
         }
     }
 
-    private boolean isRenderPaneOpen() {
+    boolean isRenderPaneOpen() {
         return lectureRenderPane != null
                 && (workspaceSplit.getItems().contains(lectureRenderPane) || renderFullScreen);
+    }
+
+    private double resolveViewportWidth() {
+        double width = getWidth();
+        if (width > 0.0) {
+            return width;
+        }
+        if (getScene() != null && getScene().getWidth() > 0.0) {
+            return getScene().getWidth();
+        }
+        return 0.0;
+    }
+
+    private boolean isCourseRailSuppressedByRender() {
+        double width = resolveViewportWidth();
+        return isRenderPaneOpen() && width > 0.0 && width < MIN_WIDTH_FOR_COURSE_RAIL_WITH_RENDER;
+    }
+
+    private void collapseCourseRailForRender() {
+        if (courseTabView != null && courseTabView.isRailVisible()) {
+            restoreCourseRailOnRenderClose = true;
+            suppressingRailSync = true;
+            try {
+                courseTabView.setRailVisible(false);
+            } finally {
+                suppressingRailSync = false;
+            }
+        }
+    }
+
+    private void rebalanceRenderSplitOnShrink() {
+        if (shuttingDown || !isRenderPaneOpen() || renderFullScreen || workspaceSplit.getDividers().size() != 1) {
+            return;
+        }
+        double splitW = workspaceSplit.getWidth() > 0.0 ? workspaceSplit.getWidth() : resolveViewportWidth();
+        if (splitW <= 0.0) {
+            return;
+        }
+        double currentDiv = workspaceSplit.getDividers().get(0).getPosition();
+        double rpWidth = (1.0 - currentDiv) * splitW;
+        double leftMin = Math.max(0.0, mainContentHost.minWidth(-1));
+        double targetMinRp = Math.min(440.0, Math.max(220.0, splitW - leftMin - 4.0));
+        if (rpWidth < targetMinRp) {
+            double maxAllowedDiv = Math.max(0.25, Math.min(0.75, (splitW - targetMinRp) / splitW));
+            if (currentDiv > maxAllowedDiv + 0.005) {
+                workspaceSplit.setDividerPositions(maxAllowedDiv);
+            }
+        }
     }
 
     private void toggleRenderPane() {
@@ -447,16 +557,38 @@ public class MainWindow extends BorderPane {
         }
         view.flushPendingEdits();
 
+        calendarTabView.setExternalSidePanelActive(true);
+        calendarTabView.setInspectorVisible(false);
+        if (view.isRailVisible()) {
+            restoreCourseRailOnRenderClose = true;
+            suppressingRailSync = true;
+            try {
+                view.setRailVisible(false);
+            } finally {
+                suppressingRailSync = false;
+            }
+        }
+
         if (lectureRenderPane == null) {
             lectureRenderPane = new LectureRenderPane(courseManager, view.getPreviewer());
             lectureRenderPane.setOnFullScreenToggle(this::setRenderFullScreen);
             lectureRenderPane.setOnCloseRequested(this::closeRenderPane);
             lectureRenderPane.setOnStatusChanged(this::updateStatus);
         }
+        UiTheme.applyToRoot(lectureRenderPane, getResolvedTheme());
 
+        double clampedDivider = Math.max(0.25, Math.min(0.75, savedSplitDivider));
+        savedSplitDivider = clampedDivider;
         if (!renderFullScreen && !workspaceSplit.getItems().contains(lectureRenderPane)) {
             workspaceSplit.getItems().setAll(mainContentHost, lectureRenderPane);
-            workspaceSplit.setDividerPositions(savedSplitDivider);
+            workspaceSplit.setDividerPositions(clampedDivider);
+            playSubtleRevealFade(renderRevealFade, lectureRenderPane, 0.0, 1.0);
+            LectureRenderPane addedPane = lectureRenderPane;
+            Platform.runLater(() -> {
+                if (!renderFullScreen && lectureRenderPane == addedPane && workspaceSplit.getItems().contains(addedPane)) {
+                    workspaceSplit.setDividerPositions(clampedDivider);
+                }
+            });
         }
 
         updateRenderButtonStates();
@@ -469,30 +601,90 @@ public class MainWindow extends BorderPane {
     }
 
     private void closeRenderPane() {
+        if (!renderFullScreen && workspaceSplit.getDividers().size() == 1) {
+            savedSplitDivider = workspaceSplit.getDividers().get(0).getPosition();
+        }
+        renderRevealFade.stop();
+        LectureRenderPane paneToClose = this.lectureRenderPane;
+        this.lectureRenderPane = null;
+        if (paneToClose != null) {
+            paneToClose.setOpacity(1.0);
+            paneToClose.setOnFullScreenToggle(null);
+            paneToClose.setOnCloseRequested(null);
+            paneToClose.setOnStatusChanged(null);
+            paneToClose.setOnLoadProgress(null);
+            paneToClose.releaseResources();
+            if (paneToClose.getScene() != null) {
+                paneToClose.applyCss();
+                paneToClose.layout();
+            }
+        }
         if (renderFullScreen) {
             setRenderFullScreen(false);
         }
-        if (workspaceSplit.getDividers().size() == 1) {
-            savedSplitDivider = workspaceSplit.getDividers().get(0).getPosition();
-        }
         workspaceSplit.getItems().setAll(mainContentHost);
-        if (lectureRenderPane != null) {
-            lectureRenderPane.releaseResources();
+        calendarTabView.setExternalSidePanelActive(false);
+        if (restoreCourseRailOnRenderClose) {
+            restoreCourseRailOnRenderClose = false;
+            if (courseTabView != null) {
+                suppressingRailSync = true;
+                try {
+                    courseTabView.setRailVisible(true);
+                } finally {
+                    suppressingRailSync = false;
+                }
+            }
         }
         updateRenderButtonStates();
     }
 
     private void updateRenderButtonStates() {
-        boolean open = isRenderPaneOpen();
-        if (open) {
-            renderCourseBtn.setText("Close Render");
-        } else {
-            renderCourseBtn.setText("Render");
-        }
+        syncTopBarControlStates();
+    }
+
+    private void syncTopBarControlStates() {
+        boolean renderOpen = isRenderPaneOpen();
+        boolean calendarMode = activeMode == ViewMode.CALENDAR;
+        boolean coursesMode = activeMode == ViewMode.COURSES;
+
+        closeRenderBtn.setVisible(renderOpen);
+        closeRenderBtn.setManaged(renderOpen);
+
+        renderCourseBtn.setText("Render");
+        renderCourseBtn.setVisible(!renderOpen);
+        renderCourseBtn.setManaged(!renderOpen);
         boolean hasSelected = courseTabView != null && courseTabView.hasSelectedCourse();
-        renderCourseBtn.setDisable(!open && !hasSelected);
+        renderCourseBtn.setDisable(renderOpen || !hasSelected);
+
         if (courseTabView != null) {
-            courseTabView.setRenderOpenState(open);
+            courseTabView.setRenderOpenState(renderOpen);
+        }
+
+        sidebarToggleBtn.setVisible(true);
+        sidebarToggleBtn.setManaged(true);
+        sidebarToggleBtn.getStyleClass().removeAll("lc-segment-active", "lc-panel-suppressed");
+        if (calendarMode) {
+            sidebarToggleBtn.setDisable(false);
+            if (renderOpen) {
+                sidebarToggleBtn.getStyleClass().add("lc-panel-suppressed");
+                sidebarToggleTooltip.setText("Close Render to open the Calendar panel");
+            } else {
+                if (calendarTabView.isInspectorVisible()) {
+                    sidebarToggleBtn.getStyleClass().add("lc-segment-active");
+                }
+                sidebarToggleTooltip.setText("Toggle Calendar side panel");
+            }
+        } else if (coursesMode) {
+            sidebarToggleBtn.setDisable(courseTabView == null);
+            if (isCourseRailSuppressedByRender()) {
+                sidebarToggleBtn.getStyleClass().add("lc-panel-suppressed");
+                sidebarToggleTooltip.setText("Close Render to open the Courses panel");
+            } else {
+                if (courseTabView != null && courseTabView.isRailVisible()) {
+                    sidebarToggleBtn.getStyleClass().add("lc-segment-active");
+                }
+                sidebarToggleTooltip.setText("Toggle Courses list panel");
+            }
         }
     }
 
@@ -511,8 +703,8 @@ public class MainWindow extends BorderPane {
                     if (renderFullScreen) {
                         restoreSideBySideFromFullScreen();
                     }
-                    if (workspaceFullScreen) {
-                        restoreWorkspaceFromFullScreen();
+                    if (appFullScreen) {
+                        restoreAppFromFullScreen();
                     }
                 }
             });
@@ -524,9 +716,10 @@ public class MainWindow extends BorderPane {
         attachFullScreenListener(stage);
 
         if (enable) {
-            if (lectureRenderPane == null || renderFullScreen) {
+            if (lectureRenderPane == null || renderFullScreen || stage == null || !stage.isShowing()) {
                 return;
             }
+            appFullScreen = false;
             if (workspaceSplit.getItems().contains(lectureRenderPane) && workspaceSplit.getDividers().size() == 1) {
                 savedSplitDivider = workspaceSplit.getDividers().get(0).getPosition();
             }
@@ -535,8 +728,9 @@ public class MainWindow extends BorderPane {
             setTop(null);
             setBottom(null);
             workspaceSplit.getItems().setAll(lectureRenderPane);
-            enterStageFullScreen(stage, true);
+            enterStageFullScreen(stage);
         } else {
+            fullScreenVerify.stop();
             if (stage != null && stage.isFullScreen()) {
                 stage.setFullScreen(false);
             }
@@ -567,70 +761,64 @@ public class MainWindow extends BorderPane {
         titleBarAfterFullScreen.playFromStart();
     }
 
-    private void setWorkspaceFullScreen(boolean enable) {
+    private void setAppFullScreen(boolean enable) {
         Stage stage = resolveWindowStage();
         attachFullScreenListener(stage);
 
         if (enable) {
-            if (studyWorkspaceView == null || activeMode != ViewMode.WORKSPACE || workspaceFullScreen) {
+            if (appFullScreen || renderFullScreen || stage == null || !stage.isShowing()) {
                 return;
             }
-            workspaceFullScreen = true;
-            studyWorkspaceView.setFullScreenState(true);
-            setTop(null);
-            setBottom(null);
-            enterStageFullScreen(stage, false);
+            appFullScreen = true;
+            enterStageFullScreen(stage);
         } else {
+            fullScreenVerify.stop();
             if (stage != null && stage.isFullScreen()) {
                 stage.setFullScreen(false);
             }
-            restoreWorkspaceFromFullScreen();
+            restoreAppFromFullScreen();
         }
     }
 
-    private void restoreWorkspaceFromFullScreen() {
-        if (!workspaceFullScreen) {
+    private void restoreAppFromFullScreen() {
+        if (!appFullScreen) {
             return;
         }
-        workspaceFullScreen = false;
-        setTop(topBar);
-        setBottom(bottomBar);
-        if (studyWorkspaceView != null) {
-            studyWorkspaceView.setFullScreenState(false);
-        }
+        appFullScreen = false;
         restorePreFullScreenMaximized(resolveWindowStage());
         titleBarAfterFullScreen.playFromStart();
     }
 
-    private void enterStageFullScreen(Stage stage, boolean renderMode) {
+    private void enterStageFullScreen(Stage stage) {
         if (stage == null) {
             return;
         }
-        preFullScreenMaximized = stage.isMaximized();
-        if (preFullScreenMaximized) {
-            stage.setMaximized(false);
-            Platform.runLater(() -> {
-                boolean stillRequested;
-                if (renderMode) {
-                    stillRequested = renderFullScreen;
-                } else {
-                    stillRequested = workspaceFullScreen;
-                }
-                if (stillRequested) {
-                    stage.setFullScreenExitHint("");
-                    stage.setFullScreen(true);
-                }
-            });
-        } else {
+        if (!stage.isFullScreen()) {
+            preFullScreenMaximized = stage.isMaximized();
+        }
+        stage.setFullScreenExitHint("");
+        stage.setFullScreen(true);
+        fullScreenVerify.playFromStart();
+    }
+
+    private void verifyStageFullScreen() {
+        Stage stage = resolveWindowStage();
+        boolean anyFullScreen = renderFullScreen || appFullScreen;
+        if (stage != null && anyFullScreen && !stage.isFullScreen()) {
             stage.setFullScreenExitHint("");
             stage.setFullScreen(true);
+            stage.requestFocus();
         }
     }
 
     private void restorePreFullScreenMaximized(Stage stage) {
         if (stage != null && preFullScreenMaximized) {
             preFullScreenMaximized = false;
-            Platform.runLater(() -> stage.setMaximized(true));
+            Platform.runLater(() -> {
+                if (!stage.isFullScreen() && !stage.isMaximized()) {
+                    stage.setMaximized(true);
+                }
+            });
         } else {
             preFullScreenMaximized = false;
         }
@@ -639,29 +827,20 @@ public class MainWindow extends BorderPane {
     private void updateModeVisibility() {
         calendarNavBtn.getStyleClass().remove("lc-segment-active");
         coursesNavBtn.getStyleClass().remove("lc-segment-active");
-        workspaceNavBtn.getStyleClass().remove("lc-segment-active");
 
         boolean calendarMode = activeMode == ViewMode.CALENDAR;
         boolean coursesMode = activeMode == ViewMode.COURSES;
-        boolean workspaceMode = activeMode == ViewMode.WORKSPACE;
 
         if (calendarMode) {
             calendarNavBtn.getStyleClass().add("lc-segment-active");
-        } else if (coursesMode) {
-            coursesNavBtn.getStyleClass().add("lc-segment-active");
         } else {
-            workspaceNavBtn.getStyleClass().add("lc-segment-active");
+            coursesNavBtn.getStyleClass().add("lc-segment-active");
         }
-
-        sidebarToggleBtn.setVisible(!workspaceMode);
-        sidebarToggleBtn.setManaged(!workspaceMode);
 
         calendarCommandBox.setVisible(calendarMode);
         calendarCommandBox.setManaged(calendarMode);
         calendarActionsBox.setVisible(calendarMode);
         calendarActionsBox.setManaged(calendarMode);
-        calendarBottomLeft.setVisible(calendarMode);
-        calendarBottomLeft.setManaged(calendarMode);
 
         courseCommandBox.setVisible(coursesMode);
         courseCommandBox.setManaged(coursesMode);
@@ -670,11 +849,13 @@ public class MainWindow extends BorderPane {
         coursePathBottomLabel.setVisible(coursesMode);
         coursePathBottomLabel.setManaged(coursesMode);
 
-        workspaceBottomLabel.setVisible(workspaceMode);
-        workspaceBottomLabel.setManaged(workspaceMode);
+        syncTopBarControlStates();
     }
 
     private void submitSentence() {
+        if (shuttingDown || addSentenceBtn.isDisabled()) {
+            return;
+        }
         String text = sentenceField.getText();
         ParserMode mode = parserModeBox.getValue();
         addSentenceBtn.setDisable(true);
@@ -686,13 +867,27 @@ public class MainWindow extends BorderPane {
         });
     }
 
+    static boolean isModalDialogShowing() {
+        for (Window window : Window.getWindows()) {
+            if (window.isShowing() && window instanceof Stage stage && stage.getModality() != Modality.NONE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void openSettingsDialog() {
+        if (shuttingDown || openSettingsDialog != null || isModalDialogShowing()) {
+            return;
+        }
         SettingsDialog dialog = new SettingsDialog(
                 getScene().getWindow(),
                 calendarService,
                 activeTheme,
                 () -> systemDarkMode,
                 this::applyTheme,
+                use24HourFormat,
+                this::applyTimeFormat,
                 () -> {
                     calendarTabView.clearSelection();
                     calendarTabView.refreshView();
@@ -709,34 +904,64 @@ public class MainWindow extends BorderPane {
     }
 
     public void flushPendingEdits() {
+        flushPendingEditsAsync();
+    }
+
+    public CompletableFuture<Void> flushPendingEditsAsync() {
         if (courseTabView != null) {
-            courseTabView.flushPendingEdits();
+            return courseTabView.flushPendingEditsAsync();
         }
-        if (studyWorkspaceView != null) {
-            studyWorkspaceView.flushPendingEdits();
-        }
+        return CompletableFuture.completedFuture(null);
     }
 
     public void shutdown() {
-        flushPendingEdits();
+        if (shutdownCompleted) {
+            return;
+        }
+        shuttingDown = true;
+        statsRequestSeq.incrementAndGet();
+        titleBarAfterFullScreen.stop();
+        fullScreenVerify.stop();
+        stopAndResetFade(viewSwitchFade);
+        stopAndResetFade(renderRevealFade);
+        stopAndResetFade(panelPulseFade);
+        Window.getWindows().removeListener(popupThemeSyncListener);
+        CompletableFuture<Void> pendingEdits = flushPendingEditsAsync();
+        try {
+            pendingEdits.get(2L, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
+        calendarTabView.shutdown();
         if (lectureRenderPane != null) {
             lectureRenderPane.releaseResources();
-        }
-        if (studyWorkspaceView != null) {
-            studyWorkspaceView.shutdown();
+            lectureRenderPane = null;
         }
         if (courseTabView != null) {
             courseTabView.shutdownPreviewer();
+            courseTabView = null;
         }
         if (sharedPreviewer != null) {
             sharedPreviewer.cleanupAllPdfCaches();
         }
         themeDetector.close();
+        CalendarService.shutdownHttp();
         AppExecutors.shutdown();
+        calendarService.shutdown();
+        shutdownCompleted = true;
     }
 
     public UiTheme getResolvedTheme() {
         return activeTheme.resolve(systemDarkMode);
+    }
+
+    public Color getResolvedBackgroundColor() {
+        return switch (getResolvedTheme()) {
+            case MIDNIGHT -> Color.web("#09090B");
+            case PAPER -> Color.web("#FFFFFF");
+            case CHARCOAL, SYSTEM -> Color.web("#1C1C1E");
+        };
     }
 
     public void applyNativeTitleBar() {
@@ -746,7 +971,7 @@ public class MainWindow extends BorderPane {
     private void handleSystemThemeChanged(boolean nextDark) {
         this.systemDarkMode = nextDark;
         Platform.runLater(() -> {
-            if (activeTheme == UiTheme.SYSTEM) {
+            if (!shuttingDown && activeTheme == UiTheme.SYSTEM) {
                 applyTheme(UiTheme.SYSTEM);
                 if (openSettingsDialog != null) {
                     openSettingsDialog.refreshResolvedTheme(nextDark);
@@ -755,23 +980,90 @@ public class MainWindow extends BorderPane {
         });
     }
 
+    public void applyTimeFormat(boolean use24Hour) {
+        this.use24HourFormat = use24Hour;
+        calendarTabView.setUse24HourFormat(use24Hour);
+    }
+
     public void applyTheme(UiTheme theme) {
-        this.activeTheme = theme;
-        UiTheme resolved = theme.resolve(systemDarkMode);
+        UiTheme nextTheme = theme != null ? theme : UiTheme.SYSTEM;
+        this.activeTheme = nextTheme;
+        if (nextTheme == UiTheme.SYSTEM) {
+            this.systemDarkMode = themeDetector.refreshDarkMode();
+            this.themeDetector.start();
+        } else {
+            this.themeDetector.stop();
+        }
+        UiTheme resolved = nextTheme.resolve(systemDarkMode);
         for (UiTheme candidate : UiTheme.values()) {
             getStyleClass().remove(candidate.getStyleClass());
         }
         getStyleClass().add(resolved.getStyleClass());
+        if (getScene() != null) {
+            getScene().setFill(getResolvedBackgroundColor());
+        }
         calendarTabView.setActiveTheme(resolved);
+        UiTheme.applyToRoot(calendarTabView, resolved);
         if (courseTabView != null) {
             courseTabView.setActiveTheme(resolved);
+            UiTheme.applyToRoot(courseTabView, resolved);
         }
-        if (studyWorkspaceView != null) {
-            studyWorkspaceView.setActiveTheme(resolved);
+        if (lectureRenderPane != null) {
+            UiTheme.applyToRoot(lectureRenderPane, resolved);
         }
+        syncPopupThemes(resolved);
         if (getScene() != null && getScene().getWindow() != null && getScene().getWindow().isShowing()) {
             applyNativeTitleBar();
         }
+    }
+
+    private void syncPopupThemes(UiTheme resolved) {
+        if (shuttingDown || resolved == null) {
+            return;
+        }
+        for (Window window : java.util.List.copyOf(Window.getWindows())) {
+            if (window instanceof PopupWindow && window.getScene() != null && window.getScene().getRoot() != null) {
+                UiTheme.applyToRoot(window.getScene().getRoot(), resolved);
+            }
+        }
+    }
+
+    private void playSubtleRevealFade(FadeTransition transition, Node target, double fromOpacity, double toOpacity) {
+        if (shuttingDown || target == null) {
+            return;
+        }
+        stopAndResetFade(transition);
+        target.setOpacity(fromOpacity);
+        transition.setNode(target);
+        transition.setFromValue(fromOpacity);
+        transition.setToValue(toOpacity);
+        transition.setInterpolator(Interpolator.EASE_OUT);
+        transition.setOnFinished(e -> target.setOpacity(1.0));
+        transition.playFromStart();
+    }
+
+    private void pulseSuppressedCue() {
+        if (shuttingDown) {
+            return;
+        }
+        stopAndResetFade(panelPulseFade);
+        Node target = closeRenderBtn.isVisible() ? closeRenderBtn : statusLabel;
+        target.setOpacity(0.65);
+        panelPulseFade.setNode(target);
+        panelPulseFade.setFromValue(0.65);
+        panelPulseFade.setToValue(1.0);
+        panelPulseFade.setInterpolator(Interpolator.EASE_OUT);
+        panelPulseFade.setOnFinished(e -> target.setOpacity(1.0));
+        panelPulseFade.playFromStart();
+    }
+
+    private static void stopAndResetFade(FadeTransition transition) {
+        transition.stop();
+        Node prev = transition.getNode();
+        if (prev != null) {
+            prev.setOpacity(1.0);
+        }
+        transition.setNode(null);
     }
 
     private void updateStatus(String status) {
@@ -779,34 +1071,82 @@ public class MainWindow extends BorderPane {
     }
 
     private void refreshFooter() {
+        if (shuttingDown) {
+            return;
+        }
         refreshCourseFooterUi();
         refreshStatsAsync();
     }
 
     private void refreshCourseFooterUi() {
-        weekLabel.setText(calendarTabView.getWeekRangeLabel());
         if (courseTabView != null) {
             coursePathBottomLabel.setText(courseTabView.getActiveLocationSummary());
             boolean hasSelected = courseTabView.hasSelectedCourse();
-            exportCourseBtn.setDisable(!hasSelected);
-            exportAllBtn.setDisable(!courseTabView.hasCourses());
+            exportCourseItem.setDisable(!hasSelected);
+            exportAllItem.setDisable(!courseTabView.hasCourses());
         } else {
             coursePathBottomLabel.setText("No course file selected");
-            exportCourseBtn.setDisable(true);
-            exportAllBtn.setDisable(true);
+            exportCourseItem.setDisable(true);
+            exportAllItem.setDisable(true);
         }
         updateRenderButtonStates();
     }
 
+    boolean isRenderFullScreen() {
+        return renderFullScreen;
+    }
+
+    boolean isAppFullScreen() {
+        return appFullScreen;
+    }
+
+    double getSavedSplitDivider() {
+        return savedSplitDivider;
+    }
+
+    SplitPane getWorkspaceSplit() {
+        return workspaceSplit;
+    }
+
+    LectureRenderPane getLectureRenderPane() {
+        return lectureRenderPane;
+    }
+
+    CalendarTabView getCalendarTabView() {
+        return calendarTabView;
+    }
+
+    CourseTabView getCourseTabView() {
+        return courseTabView;
+    }
+
+    Label getStatusLabel() {
+        return statusLabel;
+    }
+
     private void refreshStatsAsync() {
+        if (shuttingDown) {
+            return;
+        }
         long seq = statsRequestSeq.incrementAndGet();
         AppExecutors.ioExecutor().execute(() -> {
-            StorageStats stats = calendarService.getStorageStats();
-            Platform.runLater(() -> {
-                if (statsRequestSeq.get() == seq) {
-                    statsPill.setText(stats.getEventCount() + " events · " + stats.formatSize());
-                }
-            });
+            if (shuttingDown || statsRequestSeq.get() != seq) {
+                return;
+            }
+            try {
+                StorageStats stats = calendarService.getStorageStats();
+                Platform.runLater(() -> {
+                    if (!shuttingDown && statsRequestSeq.get() == seq) {
+                        statsPill.setText(stats.getEventCount() + " events · " + stats.formatSize());
+                    }
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    if (!shuttingDown && statsRequestSeq.get() == seq) {
+                        statsPill.setText("Stats unavailable");
+                    }
+                });
+            }
         });
     }
 }

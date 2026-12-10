@@ -8,7 +8,9 @@ import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.geometry.Pos;
 import javafx.scene.Cursor;
+import javafx.scene.Node;
 import javafx.scene.control.Label;
+import javafx.scene.control.OverrunStyle;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.MouseButton;
@@ -19,6 +21,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.scene.shape.Circle;
 import javafx.scene.shape.Line;
 import javafx.scene.shape.Rectangle;
 
@@ -32,6 +35,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 public class WeekGridView extends VBox {
@@ -40,65 +44,90 @@ public class WeekGridView extends VBox {
         void onSlotSelected(LocalDate date, LocalTime startTime, LocalTime endTime);
     }
 
-    private static final double GUTTER_WIDTH = 56.0;
+    private static final double GUTTER_WIDTH = 48.0;
+    private static final double NORMAL_COLUMN_MIN_WIDTH = 40.0;
+    private static final double COMPACT_COLUMN_MIN_WIDTH = 24.0;
+    private static final double NARROW_HEADER_THRESHOLD_PX = 60.0;
+    private static final double STACKED_HEADER_THRESHOLD_PX = 45.0;
     private static final double RESIZE_HANDLE_PX = 7.0;
     private static final double BOTTOM_PADDING_PX = 40.0;
-    private static final DateTimeFormatter HEADER_DAY_FORMAT = DateTimeFormatter.ofPattern("EEE MM/dd");
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
+    private static final DateTimeFormatter HEADER_DAY_NAME_FORMAT = DateTimeFormatter.ofPattern("EEE");
 
-    private final List<Label> dayHeaders = new ArrayList<>();
+    private final List<DayHeaderCell> dayHeaders = new ArrayList<>();
     private final List<Label> gutterLabels = new ArrayList<>();
     private final List<Pane> gridLayers = new ArrayList<>();
     private final List<List<Line>> gridLinesByDay = new ArrayList<>();
     private final List<Pane> eventLayers = new ArrayList<>();
     private final List<StackPane> dayColumns = new ArrayList<>();
     private final List<VBox> renderedCards = new ArrayList<>();
+    private final List<List<DayCardRef>> cardsByDay = new ArrayList<>(7);
+    private final List<List<ClusterMeta>> clustersByDay = new ArrayList<>(7);
+    private final List<List<DaySlice>> slicesByDay = new ArrayList<>(7);
+    private final HBox headerRow = new HBox();
     private final Pane gutterPane;
     private final HBox bodyColumns;
     private final ScrollPane scrollPane;
     private final Line nowLine = new Line();
-    private final PauseTransition resizeRelayoutDebounce = new PauseTransition(javafx.util.Duration.millis(40));
+    private final Circle nowDot = new Circle(4.0);
+    private final PauseTransition resizeRelayoutDebounce = new PauseTransition(javafx.util.Duration.millis(16));
 
     private double hourHeight = CalendarGridMath.DEFAULT_HOUR_HEIGHT;
     private double lastRelayoutWidth = -1.0;
+    private final double[] lastColumnWidths = new double[]{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
     private LocalDate weekStart;
+    private LocalDate todayOverrideForTest;
     private List<CalendarEvent> currentEvents = List.of();
     private Map<Long, EventColor> calendarColors = Map.of();
+    private boolean use24HourFormat = true;
     private CalendarEvent selectedEvent;
     private Consumer<CalendarEvent> onEventSelected;
     private Consumer<List<CalendarEvent>> onEventGroupSelected;
+    private BiConsumer<List<CalendarEvent>, Node> onEventGroupActivated;
     private Consumer<CalendarEvent> onEventEditRequested;
     private Consumer<CalendarEvent> onEventTimesChanged;
     private SlotCreateHandler onSlotCreateRequested;
 
     public WeekGridView() {
-        HBox headerRow = new HBox();
         headerRow.getStyleClass().add("week-header");
+        headerRow.setMinWidth(0);
         Region gutterSpacer = new Region();
         gutterSpacer.setMinWidth(GUTTER_WIDTH);
         gutterSpacer.setPrefWidth(GUTTER_WIDTH);
         gutterSpacer.setMaxWidth(GUTTER_WIDTH);
+        gutterSpacer.setMaxHeight(Double.MAX_VALUE);
         headerRow.getChildren().add(gutterSpacer);
 
         gutterPane = buildTimeGutter();
         this.bodyColumns = new HBox();
         bodyColumns.getChildren().add(gutterPane);
-        resizeRelayoutDebounce.setOnFinished(e -> renderEvents());
+        resizeRelayoutDebounce.setOnFinished(e -> relayoutForWidth());
 
         nowLine.getStyleClass().add("now-line");
         nowLine.setStartX(0);
         nowLine.setMouseTransparent(true);
+        nowDot.getStyleClass().add("now-dot");
+        nowDot.setCenterX(4.0);
+        nowDot.setMouseTransparent(true);
 
         double totalHeight = totalGridHeight();
         for (int i = 0; i < 7; i++) {
             int dayIndex = i;
-            Label dayLabel = new Label();
-            dayLabel.getStyleClass().add("day-header-label");
-            dayLabel.setAlignment(Pos.CENTER);
+            cardsByDay.add(new ArrayList<>());
+            clustersByDay.add(new ArrayList<>());
+            slicesByDay.add(new ArrayList<>());
+
+            Label dayNameLabel = new Label();
+            dayNameLabel.getStyleClass().add("day-header-name");
+            dayNameLabel.setMinWidth(0);
+            Label dayNumLabel = new Label();
+            dayNumLabel.getStyleClass().add("day-header-num");
+            dayNumLabel.setMinWidth(Region.USE_PREF_SIZE);
+
+            DayHeaderCellBox dayHeaderBox = new DayHeaderCellBox(dayNameLabel, dayNumLabel);
 
             StackPane columnStack = new StackPane();
             columnStack.getStyleClass().add("day-column");
-            columnStack.setMinWidth(80);
+            columnStack.setMinWidth(NORMAL_COLUMN_MIN_WIDTH);
             columnStack.setPrefWidth(120);
             columnStack.setMaxWidth(Double.MAX_VALUE);
             setFixedPaneHeight(columnStack, totalHeight);
@@ -108,31 +137,49 @@ public class WeekGridView extends VBox {
             Pane gridLayer = createStaticGridLayer(columnStack, dayLines);
             Pane eventsLayer = new Pane();
             setFixedPaneHeight(eventsLayer, totalHeight);
+            Rectangle eventsClip = new Rectangle();
+            eventsClip.widthProperty().bind(columnStack.widthProperty());
+            eventsClip.heightProperty().bind(columnStack.heightProperty());
+            eventsLayer.setClip(eventsClip);
             installEmptySlotCreateHandlers(eventsLayer, dayIndex);
             columnStack.getChildren().addAll(gridLayer, eventsLayer);
 
-            dayLabel.minWidthProperty().bind(columnStack.widthProperty());
-            dayLabel.prefWidthProperty().bind(columnStack.widthProperty());
-            dayLabel.maxWidthProperty().bind(columnStack.widthProperty());
+            columnStack.widthProperty().addListener((obs, oldW, newW) -> {
+                double colW = newW.doubleValue();
+                if (colW > 0.0 && (lastColumnWidths[dayIndex] < 0.0 || Math.abs(colW - lastColumnWidths[dayIndex]) >= 0.5)) {
+                    relayoutDayForWidth(dayIndex);
+                } else {
+                    updateDayHeaderCompactness(dayIndex, effectiveColumnWidth(colW));
+                }
+                if (dayIndex == 6) {
+                    syncHeaderLayoutAfterCompactnessChange();
+                }
+            });
 
-            dayHeaders.add(dayLabel);
+            dayHeaderBox.minWidthProperty().bind(columnStack.widthProperty());
+            dayHeaderBox.prefWidthProperty().bind(columnStack.widthProperty());
+            dayHeaderBox.maxWidthProperty().bind(columnStack.widthProperty());
+
+            dayHeaders.add(new DayHeaderCell(dayHeaderBox, dayNameLabel, dayNumLabel));
             dayColumns.add(columnStack);
             gridLayers.add(gridLayer);
             gridLinesByDay.add(dayLines);
             eventLayers.add(eventsLayer);
-            headerRow.getChildren().add(dayLabel);
+            headerRow.getChildren().add(dayHeaderBox);
             bodyColumns.getChildren().add(columnStack);
         }
 
-        //coalesce resize relayouts to reduce layout churn while dragging dividers
+        // Update synchronously when container width changes; keep debounce field harmlessly stopped in shutdown
         bodyColumns.widthProperty().addListener((obs, oldW, newW) -> {
             double width = newW.doubleValue();
-            if (lastRelayoutWidth < 0.0 || Math.abs(width - lastRelayoutWidth) >= 2.0) {
-                scheduleRelayout();
+            if (width > 0.0 && (lastRelayoutWidth < 0.0 || Math.abs(width - lastRelayoutWidth) >= 0.5)) {
+                lastRelayoutWidth = width;
+                relayoutForWidth();
             }
         });
 
         scrollPane = new ScrollPane(bodyColumns);
+        scrollPane.getStyleClass().add("week-grid-scroll");
         scrollPane.setFitToWidth(true);
         scrollPane.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         scrollPane.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
@@ -160,6 +207,26 @@ public class WeekGridView extends VBox {
 
         getChildren().addAll(headerRow, scrollPane);
         Platform.runLater(() -> scrollPane.setVvalue(6.0 / 24.0));
+    }
+
+    @Override
+    protected void layoutChildren() {
+        super.layoutChildren();
+        scrollPane.applyCss();
+        scrollPane.layout();
+        if (scrollPane.isNeedsLayout()) {
+            scrollPane.layout();
+        }
+        headerRow.applyCss();
+        double neededHeaderH = snapSizeY(headerRow.prefHeight(getWidth()));
+        if (getWidth() > 0.0 && Math.abs(neededHeaderH - headerRow.getHeight()) >= 0.5) {
+            super.layoutChildren();
+            scrollPane.layout();
+            if (scrollPane.isNeedsLayout()) {
+                scrollPane.layout();
+            }
+        }
+        headerRow.layout();
     }
 
     private double dayGridHeight() {
@@ -231,7 +298,7 @@ public class WeekGridView extends VBox {
         gutter.setMaxWidth(GUTTER_WIDTH);
         setFixedPaneHeight(gutter, totalGridHeight());
         for (int hour = 0; hour < 24; hour++) {
-            Label label = new Label(String.format("%02d:00", hour));
+            Label label = new Label(TimeDisplayFormat.formatGutterHour(hour, use24HourFormat));
             label.getStyleClass().add("time-gutter-label");
             label.setPrefWidth(GUTTER_WIDTH);
             label.setLayoutY(hour * hourHeight);
@@ -288,25 +355,29 @@ public class WeekGridView extends VBox {
                 double curY = clampY(ev.getY());
                 int[] range = CalendarGridMath.computeDragCreateRange(startY, curY, hourHeight);
                 LocalDate date = weekStart.plusDays(dayIndex);
-                onSlotCreateRequested.onSlotSelected(
-                        date,
-                        CalendarGridMath.minutesToTime(range[0]),
-                        CalendarGridMath.minutesToTime(range[1])
-                );
+                LocalTime slotStart = CalendarGridMath.minutesToTime(range[0]);
+                LocalTime slotEnd = CalendarGridMath.minutesToTime(range[1]);
+                Platform.runLater(() -> onSlotCreateRequested.onSlotSelected(date, slotStart, slotEnd));
             } else if (ev.getClickCount() == 2 && ev.getTarget() == layer) {
                 int[] range = CalendarGridMath.computeDoubleClickRange(clampY(ev.getY()), hourHeight);
                 LocalDate date = weekStart.plusDays(dayIndex);
-                onSlotCreateRequested.onSlotSelected(
-                        date,
-                        CalendarGridMath.minutesToTime(range[0]),
-                        CalendarGridMath.minutesToTime(range[1])
-                );
+                LocalTime slotStart = CalendarGridMath.minutesToTime(range[0]);
+                LocalTime slotEnd = CalendarGridMath.minutesToTime(range[1]);
+                Platform.runLater(() -> onSlotCreateRequested.onSlotSelected(date, slotStart, slotEnd));
             }
         });
     }
 
-    private void scheduleRelayout() {
-        resizeRelayoutDebounce.playFromStart();
+    public void setCompactWorkspaceMode(boolean compact) {
+        double minColWidth = compact ? COMPACT_COLUMN_MIN_WIDTH : NORMAL_COLUMN_MIN_WIDTH;
+        for (int i = 0; i < dayColumns.size(); i++) {
+            dayColumns.get(i).setMinWidth(minColWidth);
+            dayHeaders.get(i).numLabel.setMinWidth(Region.USE_PREF_SIZE);
+        }
+    }
+
+    public void shutdown() {
+        resizeRelayoutDebounce.stop();
     }
 
     public void setOnEventSelected(Consumer<CalendarEvent> listener) {
@@ -317,12 +388,27 @@ public class WeekGridView extends VBox {
         this.onEventGroupSelected = listener;
     }
 
+    public void setOnEventGroupActivated(BiConsumer<List<CalendarEvent>, Node> listener) {
+        this.onEventGroupActivated = listener;
+    }
+
     public void setOnEventEditRequested(Consumer<CalendarEvent> listener) {
         this.onEventEditRequested = listener;
     }
 
     public void setOnEventTimesChanged(Consumer<CalendarEvent> listener) {
         this.onEventTimesChanged = listener;
+    }
+
+    public void setUse24HourFormat(boolean use24Hour) {
+        if (this.use24HourFormat == use24Hour) {
+            return;
+        }
+        this.use24HourFormat = use24Hour;
+        for (int hour = 0; hour < gutterLabels.size(); hour++) {
+            gutterLabels.get(hour).setText(TimeDisplayFormat.formatGutterHour(hour, use24Hour));
+        }
+        renderEvents();
     }
 
     public void setOnSlotCreateRequested(SlotCreateHandler listener) {
@@ -337,6 +423,19 @@ public class WeekGridView extends VBox {
                             List<CalendarEvent> events,
                             CalendarEvent selectedEvent,
                             Map<Long, EventColor> calendarColors) {
+        this.todayOverrideForTest = null;
+        applyWeekData(weekStart, events, selectedEvent, calendarColors);
+    }
+
+    void setWeekDataForTest(LocalDate weekStart, LocalDate todayOverride, List<CalendarEvent> events) {
+        this.todayOverrideForTest = todayOverride;
+        applyWeekData(weekStart, events, null, Map.of());
+    }
+
+    private void applyWeekData(LocalDate weekStart,
+                               List<CalendarEvent> events,
+                               CalendarEvent selectedEvent,
+                               Map<Long, EventColor> calendarColors) {
         this.weekStart = weekStart;
         if (events == null) {
             this.currentEvents = List.of();
@@ -351,6 +450,10 @@ public class WeekGridView extends VBox {
         this.selectedEvent = selectedEvent;
         updateHeaders();
         renderEvents();
+    }
+
+    private LocalDate effectiveToday() {
+        return todayOverrideForTest != null ? todayOverrideForTest : LocalDate.now();
     }
 
     public void setSelectedEvent(CalendarEvent selectedEvent) {
@@ -387,19 +490,80 @@ public class WeekGridView extends VBox {
         return a.getUid().equals(b.getUid()) && a.getStartTime().equals(b.getStartTime());
     }
 
+    private double effectiveColumnWidth(double fallbackColWidth) {
+        double bodyW = bodyColumns.getWidth();
+        if (bodyW > GUTTER_WIDTH) {
+            return (bodyW - GUTTER_WIDTH) / 7.0;
+        }
+        return fallbackColWidth;
+    }
+
+    private void syncHeaderLayoutAfterCompactnessChange() {
+        if (!headerRow.isNeedsLayout()) {
+            return;
+        }
+        headerRow.layout();
+        if (getWidth() > 0.0 && Math.abs(snapSizeY(headerRow.prefHeight(getWidth())) - headerRow.getHeight()) >= 0.5) {
+            requestLayout();
+        }
+    }
+
     private void updateHeaders() {
         if (weekStart == null) {
             return;
         }
-        LocalDate today = LocalDate.now();
+        LocalDate today = effectiveToday();
         for (int d = 0; d < 7; d++) {
             LocalDate day = weekStart.plusDays(d);
-            Label header = dayHeaders.get(d);
-            header.setText(day.format(HEADER_DAY_FORMAT));
-            header.getStyleClass().remove("day-header-today");
+            DayHeaderCell header = dayHeaders.get(d);
+            header.nameLabel.setText(day.format(HEADER_DAY_NAME_FORMAT));
+            header.numLabel.setText(String.valueOf(day.getDayOfMonth()));
+            header.cell.getStyleClass().remove("day-header-today");
+            header.numLabel.getStyleClass().remove("today-badge");
             if (day.equals(today)) {
-                header.getStyleClass().add("day-header-today");
+                header.cell.getStyleClass().add("day-header-today");
+                header.numLabel.getStyleClass().add("today-badge");
             }
+            updateDayHeaderCompactness(d, effectiveColumnWidth(dayColumns.get(d).getWidth()));
+        }
+        headerRow.requestLayout();
+        requestLayout();
+    }
+
+    private void updateDayHeaderCompactness(int d, double colWidth) {
+        if (d < 0 || d >= dayHeaders.size()) {
+            return;
+        }
+        DayHeaderCell header = dayHeaders.get(d);
+        boolean stacked = colWidth > 0.0 && colWidth < STACKED_HEADER_THRESHOLD_PX;
+        boolean narrow = !stacked && colWidth > 0.0 && colWidth < NARROW_HEADER_THRESHOLD_PX;
+        boolean hasStacked = header.cell.getStyleClass().contains("day-header-stacked");
+        boolean hasNarrow = header.cell.getStyleClass().contains("day-header-narrow");
+        boolean changed = false;
+
+        if (stacked && !hasStacked) {
+            header.cell.getStyleClass().add("day-header-stacked");
+            changed = true;
+        } else if (!stacked && hasStacked) {
+            header.cell.getStyleClass().remove("day-header-stacked");
+            changed = true;
+        }
+
+        if (narrow && !hasNarrow) {
+            header.cell.getStyleClass().add("day-header-narrow");
+            changed = true;
+        } else if (!narrow && hasNarrow) {
+            header.cell.getStyleClass().remove("day-header-narrow");
+            changed = true;
+        }
+
+        double targetSpacing = (stacked || narrow) ? 1.5 : 4.0;
+        if (header.cell.setMode(stacked, targetSpacing)) {
+            changed = true;
+        }
+        if (changed) {
+            header.cell.requestLayout();
+            headerRow.requestLayout();
         }
     }
 
@@ -409,18 +573,89 @@ public class WeekGridView extends VBox {
         }
         lastRelayoutWidth = bodyColumns.getWidth();
         renderedCards.clear();
-        LocalDate today = LocalDate.now();
+        LocalDate today = effectiveToday();
         for (int d = 0; d < 7; d++) {
-            Pane layer = eventLayers.get(d);
-            layer.getChildren().clear();
+            lastColumnWidths[d] = dayColumns.get(d).getWidth();
+            slicesByDay.set(d, collectDaySlices(weekStart.plusDays(d)));
+            renderDay(d, today);
+        }
+    }
 
-            LocalDate day = weekStart.plusDays(d);
-            List<DaySlice> slices = collectDaySlices(day);
-            layoutDaySlices(dayColumns.get(d), layer, slices, day);
+    private void renderDay(int dayIndex, LocalDate today) {
+        List<DayCardRef> existingRefs = cardsByDay.get(dayIndex);
+        for (DayCardRef ref : existingRefs) {
+            renderedCards.remove(ref.card);
+        }
+        existingRefs.clear();
+        List<ClusterMeta> clusterMetas = clustersByDay.get(dayIndex);
+        clusterMetas.clear();
 
-            if (day.equals(today)) {
-                addNowLine(dayColumns.get(d), layer);
+        Pane layer = eventLayers.get(dayIndex);
+        layer.getChildren().clear();
+
+        LocalDate day = weekStart.plusDays(dayIndex);
+        List<DaySlice> slices = slicesByDay.get(dayIndex);
+        layoutDaySlices(dayIndex, dayColumns.get(dayIndex), layer, slices, day);
+
+        if (day.equals(today)) {
+            addNowLine(dayColumns.get(dayIndex), layer);
+        }
+    }
+
+    private void relayoutForWidth() {
+        if (weekStart == null) {
+            return;
+        }
+        lastRelayoutWidth = bodyColumns.getWidth();
+        for (int d = 0; d < 7; d++) {
+            relayoutDayForWidth(d);
+        }
+        syncHeaderLayoutAfterCompactnessChange();
+    }
+
+    private void relayoutDayForWidth(int d) {
+        if (weekStart == null) {
+            return;
+        }
+        StackPane col = dayColumns.get(d);
+        double colWidth = col.getWidth();
+        if (colWidth <= 0) {
+            colWidth = 120.0;
+        }
+        lastColumnWidths[d] = colWidth;
+        updateDayHeaderCompactness(d, effectiveColumnWidth(colWidth));
+        LocalDate today = effectiveToday();
+        boolean collapseFlipped = false;
+        for (ClusterMeta meta : clustersByDay.get(d)) {
+            if (CalendarGridMath.shouldCollapseCluster(meta.sliceCount, colWidth) != meta.collapsed) {
+                collapseFlipped = true;
+                break;
             }
+        }
+        if (collapseFlipped) {
+            renderDay(d, today);
+            return;
+        }
+        for (DayCardRef ref : cardsByDay.get(d)) {
+            if (ref.stacked) {
+                double width = Math.max(16.0, colWidth - 4.0);
+                ref.card.setLayoutX(2.0);
+                ref.card.setPrefWidth(width);
+                ref.card.setMaxWidth(width);
+            } else {
+                double xGap = 2.0;
+                double laneWidth = Math.max(16.0, (colWidth - xGap * (ref.totalLanes + 1)) / ref.totalLanes);
+                double x = xGap + ref.lane * (laneWidth + xGap);
+                ref.card.setLayoutX(x);
+                ref.card.setPrefWidth(laneWidth);
+                ref.card.setMaxWidth(laneWidth);
+                if (ref.titleLabel != null && !ref.compactHeight) {
+                    ref.titleLabel.setWrapText(laneWidth >= 85.0);
+                }
+            }
+        }
+        if (weekStart.plusDays(d).equals(today)) {
+            nowLine.setEndX(colWidth);
         }
     }
 
@@ -434,7 +669,9 @@ public class WeekGridView extends VBox {
         nowLine.setStartY(y);
         nowLine.setEndY(y);
         nowLine.setEndX(width);
-        layer.getChildren().add(nowLine);
+        nowDot.setCenterX(4.0);
+        nowDot.setCenterY(y);
+        layer.getChildren().addAll(nowLine, nowDot);
     }
 
     private List<DaySlice> collectDaySlices(LocalDate day) {
@@ -464,7 +701,7 @@ public class WeekGridView extends VBox {
         return slices;
     }
 
-    private void layoutDaySlices(StackPane column, Pane layer, List<DaySlice> slices, LocalDate day) {
+    private void layoutDaySlices(int dayIndex, StackPane column, Pane layer, List<DaySlice> slices, LocalDate day) {
         if (slices.isEmpty()) {
             return;
         }
@@ -472,6 +709,9 @@ public class WeekGridView extends VBox {
         if (colWidth <= 0) {
             colWidth = 120.0;
         }
+
+        List<DayCardRef> dayRefs = cardsByDay.get(dayIndex);
+        List<ClusterMeta> dayClusterMetas = clustersByDay.get(dayIndex);
 
         List<long[]> intervals = new ArrayList<>(slices.size());
         for (DaySlice slice : slices) {
@@ -487,9 +727,13 @@ public class WeekGridView extends VBox {
             }
             List<CalendarEvent> immutableGroup = Collections.unmodifiableList(clusterEvents);
 
-            if (CalendarGridMath.shouldCollapseCluster(clusterSlices.size(), colWidth)) {
+            boolean collapsed = CalendarGridMath.shouldCollapseCluster(clusterSlices.size(), colWidth);
+            dayClusterMetas.add(new ClusterMeta(clusterSlices.size(), collapsed));
+
+            if (collapsed) {
                 VBox stackBox = buildStackCard(cluster, immutableGroup, colWidth);
                 renderedCards.add(stackBox);
+                dayRefs.add(new DayCardRef(stackBox, true, 0, 1, null, false));
                 layer.getChildren().add(stackBox);
                 continue;
             }
@@ -515,8 +759,8 @@ public class WeekGridView extends VBox {
             for (DaySlice slice : clusterSlices) {
                 double xGap = 2.0;
                 double laneWidth = (colWidth - xGap * (totalLanes + 1)) / totalLanes;
-                if (laneWidth < 24.0) {
-                    laneWidth = 24.0;
+                if (laneWidth < 16.0) {
+                    laneWidth = 16.0;
                 }
                 double x = xGap + slice.lane * (laneWidth + xGap);
                 double y = (slice.startMin / 60.0) * hourHeight;
@@ -525,7 +769,8 @@ public class WeekGridView extends VBox {
                     height = CalendarGridMath.MIN_EVENT_CARD_HEIGHT_PX;
                 }
 
-                VBox box = buildEventCard(slice, day, height, immutableGroup);
+                Label[] titleHolder = new Label[1];
+                VBox box = buildEventCard(slice, day, height, laneWidth, immutableGroup, titleHolder);
                 box.setLayoutX(x);
                 box.setLayoutY(y);
                 box.setMinHeight(0.0);
@@ -534,6 +779,7 @@ public class WeekGridView extends VBox {
                 box.setPrefHeight(height);
                 box.setMaxHeight(height);
                 applyCardClip(box);
+                dayRefs.add(new DayCardRef(box, false, slice.lane, totalLanes, titleHolder[0], height < 34.0));
                 layer.getChildren().add(box);
             }
         }
@@ -543,7 +789,7 @@ public class WeekGridView extends VBox {
                                 List<CalendarEvent> clusterEvents,
                                 double colWidth) {
         double x = 2.0;
-        double width = Math.max(36.0, colWidth - 4.0);
+        double width = Math.max(16.0, colWidth - 4.0);
         double y = (cluster.getStartMin() / 60.0) * hourHeight;
         double height = ((cluster.getEndMin() - cluster.getStartMin()) / 60.0) * hourHeight;
         if (height < CalendarGridMath.MIN_EVENT_CARD_HEIGHT_PX) {
@@ -551,6 +797,7 @@ public class WeekGridView extends VBox {
         }
 
         VBox box = new VBox(2);
+        box.setMinWidth(0.0);
         box.setUserData(clusterEvents);
         box.getStyleClass().addAll("event-block", "event-stack-block");
         for (CalendarEvent event : clusterEvents) {
@@ -562,10 +809,12 @@ public class WeekGridView extends VBox {
 
         Label countBadge = new Label(clusterEvents.size() + " events");
         countBadge.getStyleClass().add("event-stack-badge");
-        countBadge.setMinWidth(Region.USE_PREF_SIZE);
+        countBadge.setMinWidth(0.0);
 
-        String spanText = CalendarGridMath.minutesToTime((int) cluster.getStartMin()).format(TIME_FORMAT)
-                + "-" + CalendarGridMath.minutesToTime((int) cluster.getEndMin()).format(TIME_FORMAT);
+        String spanText = TimeDisplayFormat.formatRange(
+                CalendarGridMath.minutesToTime((int) cluster.getStartMin()),
+                CalendarGridMath.minutesToTime((int) cluster.getEndMin()),
+                use24HourFormat);
 
         if (height < 38.0) {
             Label compactTitle = new Label(clusterEvents.get(0).getTitle());
@@ -573,6 +822,7 @@ public class WeekGridView extends VBox {
             compactTitle.setWrapText(false);
             compactTitle.setMinWidth(0.0);
             HBox topRow = new HBox(5, countBadge, compactTitle);
+            topRow.setMinWidth(0.0);
             topRow.setAlignment(Pos.CENTER_LEFT);
             box.getChildren().add(topRow);
         } else {
@@ -580,12 +830,14 @@ public class WeekGridView extends VBox {
             spanLabel.getStyleClass().add("event-time");
             spanLabel.setMinWidth(0.0);
             HBox topRow = new HBox(5, countBadge, spanLabel);
+            topRow.setMinWidth(0.0);
             topRow.setAlignment(Pos.CENTER_LEFT);
 
             int extraCount = clusterEvents.size() - 1;
             Label previewTitle = new Label(clusterEvents.get(0).getTitle() + " (+" + extraCount + " more)");
             previewTitle.getStyleClass().add("event-title");
             previewTitle.setWrapText(false);
+            previewTitle.setMinWidth(0.0);
             box.getChildren().addAll(topRow, previewTitle);
         }
 
@@ -594,9 +846,7 @@ public class WeekGridView extends VBox {
             if (tip.length() > 0) {
                 tip.append('\n');
             }
-            tip.append(event.getStartTime().format(TIME_FORMAT))
-                    .append('-')
-                    .append(event.getEndTime().format(TIME_FORMAT))
+            tip.append(TimeDisplayFormat.formatRange(event.getStartTime(), event.getEndTime(), use24HourFormat))
                     .append(' ')
                     .append(event.getTitle());
         }
@@ -617,7 +867,9 @@ public class WeekGridView extends VBox {
                 return;
             }
             ev.consume();
-            if (onEventGroupSelected != null) {
+            if (onEventGroupActivated != null) {
+                onEventGroupActivated.accept(clusterEvents, box);
+            } else if (onEventGroupSelected != null) {
                 onEventGroupSelected.accept(clusterEvents);
             } else if (onEventSelected != null && !clusterEvents.isEmpty()) {
                 onEventSelected.accept(clusterEvents.get(0));
@@ -636,12 +888,15 @@ public class WeekGridView extends VBox {
     private VBox buildEventCard(DaySlice slice,
                                 LocalDate day,
                                 double cardHeight,
-                                List<CalendarEvent> clusterEvents) {
+                                double cardWidth,
+                                List<CalendarEvent> clusterEvents,
+                                Label[] titleHolder) {
         CalendarEvent event = slice.event;
         boolean canDragTiming = event.getId() > 0
                 && event.getStartTime().toLocalDate().equals(event.getEndTime().toLocalDate());
 
         VBox box = new VBox(1);
+        box.setMinWidth(0.0);
         box.setUserData(event);
         box.getStyleClass().add("event-block");
         box.getStyleClass().add(resolveEventColorClass(event));
@@ -649,19 +904,31 @@ public class WeekGridView extends VBox {
             box.getStyleClass().add("event-selected");
         }
 
-        String timeRange = event.getStartTime().format(TIME_FORMAT) + "-" + event.getEndTime().format(TIME_FORMAT);
+        String timeRange = TimeDisplayFormat.formatRange(event.getStartTime(), event.getEndTime(), use24HourFormat);
         Label timeLabel = new Label(timeRange);
         timeLabel.getStyleClass().add("event-time");
+        timeLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
+        timeLabel.setMinWidth(0.0);
 
         if (cardHeight < 34.0) {
             Label compactLabel = new Label(event.getTitle() + " · " + timeRange);
             compactLabel.getStyleClass().add("event-title");
+            compactLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
             compactLabel.setWrapText(false);
+            compactLabel.setMinWidth(0.0);
+            if (titleHolder != null) {
+                titleHolder[0] = compactLabel;
+            }
             box.getChildren().add(compactLabel);
         } else {
             Label title = new Label(event.getTitle());
             title.getStyleClass().add("event-title");
-            title.setWrapText(true);
+            title.setTextOverrun(OverrunStyle.ELLIPSIS);
+            title.setWrapText(cardWidth >= 85.0);
+            title.setMinWidth(0.0);
+            if (titleHolder != null) {
+                titleHolder[0] = title;
+            }
             box.getChildren().addAll(title, timeLabel);
         }
 
@@ -685,11 +952,14 @@ public class WeekGridView extends VBox {
                                               boolean canDragTiming,
                                               List<CalendarEvent> clusterEvents) {
         CalendarEvent event = slice.event;
+        final boolean[] draggingPrimary = new boolean[]{false};
         final boolean[] resizing = new boolean[]{false};
         final boolean[] moved = new boolean[]{false};
         final double[] pressSceneY = new double[]{0.0};
         final int[] newStartMin = new int[]{(int) slice.startMin};
         final int[] newEndMin = new int[]{(int) slice.endMin};
+        final int[] lastDraggedStart = new int[]{(int) slice.startMin};
+        final int[] lastDraggedEnd = new int[]{(int) slice.endMin};
 
         box.setOnMouseMoved(ev -> {
             if (!canDragTiming) {
@@ -705,18 +975,25 @@ public class WeekGridView extends VBox {
 
         box.setOnMousePressed(ev -> {
             if (ev.getButton() != MouseButton.PRIMARY) {
+                draggingPrimary[0] = false;
                 return;
             }
             ev.consume();
+            draggingPrimary[0] = true;
             pressSceneY[0] = ev.getSceneY();
             moved[0] = false;
             newStartMin[0] = (int) slice.startMin;
             newEndMin[0] = (int) slice.endMin;
+            lastDraggedStart[0] = (int) slice.startMin;
+            lastDraggedEnd[0] = (int) slice.endMin;
             resizing[0] = canDragTiming && ev.getY() >= box.getHeight() - RESIZE_HANDLE_PX;
         });
 
         box.setOnMouseDragged(ev -> {
-            if (!canDragTiming) {
+            if (!canDragTiming || !draggingPrimary[0]
+                    || ev.getButton() == MouseButton.SECONDARY
+                    || ev.getButton() == MouseButton.MIDDLE
+                    || (!ev.isPrimaryButtonDown() && ev.getButton() != MouseButton.PRIMARY)) {
                 return;
             }
             ev.consume();
@@ -727,28 +1004,41 @@ public class WeekGridView extends VBox {
             moved[0] = true;
             int deltaMinutes = CalendarGridMath.snapMinutes15((int) Math.round((deltaY / hourHeight) * 60.0));
 
+            int candStart;
+            int candEnd;
             if (resizing[0]) {
-                newStartMin[0] = (int) slice.startMin;
-                newEndMin[0] = CalendarGridMath.computeResizeEnd((int) slice.startMin, (int) slice.endMin, deltaMinutes);
+                candStart = (int) slice.startMin;
+                candEnd = CalendarGridMath.computeResizeEnd((int) slice.startMin, (int) slice.endMin, deltaMinutes);
             } else {
                 int[] movedRange = CalendarGridMath.computeDragMoveRange((int) slice.startMin, (int) slice.endMin, deltaMinutes);
-                newStartMin[0] = movedRange[0];
-                newEndMin[0] = movedRange[1];
+                candStart = movedRange[0];
+                candEnd = movedRange[1];
             }
 
-            double y = (newStartMin[0] / 60.0) * hourHeight;
-            double h = Math.max(18.0, ((newEndMin[0] - newStartMin[0]) / 60.0) * hourHeight);
+            if (candStart == lastDraggedStart[0] && candEnd == lastDraggedEnd[0]) {
+                return;
+            }
+            lastDraggedStart[0] = candStart;
+            lastDraggedEnd[0] = candEnd;
+            newStartMin[0] = candStart;
+            newEndMin[0] = candEnd;
+
+            double y = (candStart / 60.0) * hourHeight;
+            double h = Math.max(18.0, ((candEnd - candStart) / 60.0) * hourHeight);
             box.setLayoutY(y);
             box.setPrefHeight(h);
             box.setMaxHeight(h);
-            timeLabel.setText(CalendarGridMath.minutesToTime(newStartMin[0]).format(TIME_FORMAT)
-                    + "-" + CalendarGridMath.minutesToTime(newEndMin[0]).format(TIME_FORMAT));
+            timeLabel.setText(TimeDisplayFormat.formatRange(
+                    CalendarGridMath.minutesToTime(candStart),
+                    CalendarGridMath.minutesToTime(candEnd),
+                    use24HourFormat));
         });
 
         box.setOnMouseReleased(ev -> {
             if (ev.getButton() != MouseButton.PRIMARY) {
                 return;
             }
+            draggingPrimary[0] = false;
             ev.consume();
             if (moved[0] && canDragTiming && (newStartMin[0] != slice.startMin || newEndMin[0] != slice.endMin)) {
                 CalendarEvent updated = new CalendarEvent(
@@ -768,16 +1058,20 @@ public class WeekGridView extends VBox {
                 }
                 return;
             }
-            if (clusterEvents != null && clusterEvents.size() > 1 && onEventGroupSelected != null) {
+            if (clusterEvents != null && clusterEvents.size() > 1 && (onEventGroupActivated != null || onEventGroupSelected != null)) {
                 if (onEventSelected != null) {
                     onEventSelected.accept(event);
                 }
-                onEventGroupSelected.accept(clusterEvents);
+                if (onEventGroupActivated != null) {
+                    onEventGroupActivated.accept(clusterEvents, box);
+                } else {
+                    onEventGroupSelected.accept(clusterEvents);
+                }
             } else if (onEventSelected != null) {
                 onEventSelected.accept(event);
             }
             if (ev.getClickCount() == 2 && onEventEditRequested != null) {
-                onEventEditRequested.accept(event);
+                Platform.runLater(() -> onEventEditRequested.accept(event));
             }
         });
     }
@@ -795,6 +1089,148 @@ public class WeekGridView extends VBox {
             return layerColor.getStyleClass();
         }
         return EventColor.fallbackForCategory(event.getCategory()).getStyleClass();
+    }
+
+    private static final class DayHeaderCellBox extends StackPane {
+        final Label nameLabel;
+        final Label numLabel;
+        private boolean stacked;
+        private double spacing = 4.0;
+
+        DayHeaderCellBox(Label nameLabel, Label numLabel) {
+            this.nameLabel = nameLabel;
+            this.numLabel = numLabel;
+            getStyleClass().addAll("day-header-cell", "day-header-label");
+            setAlignment(Pos.CENTER);
+            setMinWidth(0);
+            getChildren().addAll(nameLabel, numLabel);
+        }
+
+        boolean setMode(boolean stacked, double spacing) {
+            if (this.stacked == stacked && Math.abs(this.spacing - spacing) <= 0.01) {
+                return false;
+            }
+            this.stacked = stacked;
+            this.spacing = spacing;
+            requestLayout();
+            return true;
+        }
+
+        @Override
+        protected double computeMinWidth(double height) {
+            double hInsets = snappedLeftInset() + snappedRightInset();
+            double nameMin = Math.max(0.0, nameLabel.minWidth(-1));
+            double numMin = Math.max(0.0, numLabel.minWidth(-1));
+            if (stacked) {
+                return hInsets + Math.max(nameMin, numMin);
+            }
+            return hInsets + nameMin + spacing + numMin;
+        }
+
+        @Override
+        protected double computePrefWidth(double height) {
+            double hInsets = snappedLeftInset() + snappedRightInset();
+            double nameW = Math.max(0.0, nameLabel.prefWidth(-1));
+            double numW = Math.max(0.0, numLabel.prefWidth(-1));
+            if (stacked) {
+                return hInsets + Math.max(nameW, numW);
+            }
+            return hInsets + nameW + spacing + numW;
+        }
+
+        @Override
+        protected double computeMinHeight(double width) {
+            return computePrefHeight(width);
+        }
+
+        @Override
+        protected double computePrefHeight(double width) {
+            double vInsets = snappedTopInset() + snappedBottomInset();
+            double nameH = Math.max(0.0, nameLabel.prefHeight(-1));
+            double numH = Math.max(0.0, numLabel.prefHeight(-1));
+            if (stacked) {
+                return vInsets + nameH + spacing + numH;
+            }
+            return vInsets + Math.max(nameH, numH);
+        }
+
+        @Override
+        protected void layoutChildren() {
+            double left = snappedLeftInset();
+            double right = snappedRightInset();
+            double top = snappedTopInset();
+            double bottom = snappedBottomInset();
+            double availW = Math.max(0.0, getWidth() - left - right);
+            double availH = Math.max(0.0, getHeight() - top - bottom);
+
+            double namePrefW = Math.max(0.0, nameLabel.prefWidth(-1));
+            double numPrefW = Math.max(0.0, numLabel.prefWidth(-1));
+
+            if (stacked) {
+                double nameW = Math.min(namePrefW, availW);
+                double numW = Math.min(numPrefW, availW);
+                double nameH = Math.max(0.0, nameLabel.prefHeight(nameW));
+                double numH = Math.max(0.0, numLabel.prefHeight(numW));
+                double totalH = nameH + spacing + numH;
+                double startY = top + Math.max(0.0, (availH - totalH) / 2.0);
+                double nameX = left + Math.max(0.0, (availW - nameW) / 2.0);
+                double numX = left + Math.max(0.0, (availW - numW) / 2.0);
+                nameLabel.resizeRelocate(snapPositionX(nameX), snapPositionY(startY), snapSizeX(nameW), snapSizeY(nameH));
+                numLabel.resizeRelocate(snapPositionX(numX), snapPositionY(startY + nameH + spacing), snapSizeX(numW), snapSizeY(numH));
+            } else {
+                double numMinW = Math.max(0.0, numLabel.minWidth(-1));
+                double numW = Math.min(numPrefW, Math.max(numMinW, availW));
+                double nameW = Math.min(namePrefW, Math.max(0.0, availW - spacing - numW));
+                double totalW = nameW + spacing + numW;
+                double startX = left + Math.max(0.0, (availW - totalW) / 2.0);
+                double nameH = Math.max(0.0, nameLabel.prefHeight(nameW));
+                double numH = Math.max(0.0, numLabel.prefHeight(numW));
+                double nameY = top + Math.max(0.0, (availH - nameH) / 2.0);
+                double numY = top + Math.max(0.0, (availH - numH) / 2.0);
+                nameLabel.resizeRelocate(snapPositionX(startX), snapPositionY(nameY), snapSizeX(nameW), snapSizeY(nameH));
+                numLabel.resizeRelocate(snapPositionX(startX + nameW + spacing), snapPositionY(numY), snapSizeX(numW), snapSizeY(numH));
+            }
+        }
+    }
+
+    private static final class DayHeaderCell {
+        final DayHeaderCellBox cell;
+        final Label nameLabel;
+        final Label numLabel;
+
+        DayHeaderCell(DayHeaderCellBox cell, Label nameLabel, Label numLabel) {
+            this.cell = cell;
+            this.nameLabel = nameLabel;
+            this.numLabel = numLabel;
+        }
+    }
+
+    private static final class DayCardRef {
+        final VBox card;
+        final boolean stacked;
+        final int lane;
+        final int totalLanes;
+        final Label titleLabel;
+        final boolean compactHeight;
+
+        DayCardRef(VBox card, boolean stacked, int lane, int totalLanes, Label titleLabel, boolean compactHeight) {
+            this.card = card;
+            this.stacked = stacked;
+            this.lane = lane;
+            this.totalLanes = totalLanes;
+            this.titleLabel = titleLabel;
+            this.compactHeight = compactHeight;
+        }
+    }
+
+    private static final class ClusterMeta {
+        final int sliceCount;
+        final boolean collapsed;
+
+        ClusterMeta(int sliceCount, boolean collapsed) {
+            this.sliceCount = sliceCount;
+            this.collapsed = collapsed;
+        }
     }
 
     private static class DaySlice {
