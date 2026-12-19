@@ -30,6 +30,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -51,6 +52,7 @@ public class WeekGridView extends VBox {
     private static final double STACKED_HEADER_THRESHOLD_PX = 45.0;
     private static final double RESIZE_HANDLE_PX = 7.0;
     private static final double BOTTOM_PADDING_PX = 40.0;
+    private static final int MAX_POOLED_CARDS = 160;
     private static final DateTimeFormatter HEADER_DAY_NAME_FORMAT = DateTimeFormatter.ofPattern("EEE");
 
     private final List<DayHeaderCell> dayHeaders = new ArrayList<>();
@@ -60,6 +62,7 @@ public class WeekGridView extends VBox {
     private final List<Pane> eventLayers = new ArrayList<>();
     private final List<StackPane> dayColumns = new ArrayList<>();
     private final List<VBox> renderedCards = new ArrayList<>();
+    private final ArrayDeque<PooledEventCard> cardPool = new ArrayDeque<>();
     private final List<List<DayCardRef>> cardsByDay = new ArrayList<>(7);
     private final List<List<ClusterMeta>> clustersByDay = new ArrayList<>(7);
     private final List<List<DaySlice>> slicesByDay = new ArrayList<>(7);
@@ -582,11 +585,21 @@ public class WeekGridView extends VBox {
         }
     }
 
+    void clearCardPoolForBenchmark() {
+        cardPool.clear();
+    }
+
     private void renderDay(int dayIndex, LocalDate today, boolean bulkRender) {
         List<DayCardRef> existingRefs = cardsByDay.get(dayIndex);
-        if (!bulkRender) {
-            for (DayCardRef ref : existingRefs) {
+        for (DayCardRef ref : existingRefs) {
+            if (!bulkRender) {
                 renderedCards.remove(ref.card);
+            }
+            if (ref.pooledCard != null) {
+                ref.pooledCard.resetForPool();
+                if (cardPool.size() < MAX_POOLED_CARDS) {
+                    cardPool.addLast(ref.pooledCard);
+                }
             }
         }
         existingRefs.clear();
@@ -758,7 +771,7 @@ public class WeekGridView extends VBox {
             if (collapsed) {
                 VBox stackBox = buildStackCard(cluster, immutableGroup, colWidth);
                 renderedCards.add(stackBox);
-                dayRefs.add(new DayCardRef(stackBox, true, 0, 1, null, false));
+                dayRefs.add(new DayCardRef(stackBox, null, true, 0, 1, null, false));
                 layer.getChildren().add(stackBox);
                 continue;
             }
@@ -794,18 +807,24 @@ public class WeekGridView extends VBox {
                     height = CalendarGridMath.MIN_EVENT_CARD_HEIGHT_PX;
                 }
 
-                Label[] titleHolder = new Label[1];
-                VBox box = buildEventCard(slice, day, height, laneWidth, immutableGroup, titleHolder);
-                box.setLayoutX(x);
-                box.setLayoutY(y);
-                box.setMinHeight(0.0);
-                box.setPrefWidth(laneWidth);
-                box.setMaxWidth(laneWidth);
-                box.setPrefHeight(height);
-                box.setMaxHeight(height);
-                applyCardClip(box, laneWidth, height);
-                dayRefs.add(new DayCardRef(box, false, slice.lane, totalLanes, titleHolder[0], height < 34.0));
-                layer.getChildren().add(box);
+                PooledEventCard pooled = cardPool.pollLast();
+                if (pooled == null) {
+                    pooled = new PooledEventCard();
+                }
+                pooled.bind(
+                        slice,
+                        day,
+                        x,
+                        y,
+                        laneWidth,
+                        height,
+                        resolveEventColorClass(slice.event),
+                        isSameOccurrence(selectedEvent, slice.event),
+                        immutableGroup
+                );
+                renderedCards.add(pooled.box);
+                dayRefs.add(new DayCardRef(pooled.box, pooled, false, slice.lane, totalLanes, pooled.titleLabel, height < 34.0));
+                layer.getChildren().add(pooled.box);
             }
         }
     }
@@ -914,199 +933,268 @@ public class WeekGridView extends VBox {
         }
     }
 
-    private void updateCardClipHeight(Region card, double height) {
-        if (card.getClip() instanceof Rectangle clip) {
+    private final class PooledEventCard {
+        final VBox box = new VBox(1);
+        final Label titleLabel = new Label();
+        final Label timeLabel = new Label();
+        final Rectangle clip = new Rectangle();
+        Tooltip lazyTooltip;
+        String tooltipText = "";
+        String boundColorClass = "";
+        boolean boundSelected;
+        boolean compactMode;
+        boolean childrenInitialized;
+
+        CalendarEvent event;
+        DaySlice slice;
+        LocalDate day;
+        boolean canDragTiming;
+        List<CalendarEvent> clusterEvents;
+
+        boolean draggingPrimary;
+        boolean resizing;
+        boolean moved;
+        double pressSceneY;
+        int newStartMin;
+        int newEndMin;
+        int lastDraggedStart;
+        int lastDraggedEnd;
+
+        PooledEventCard() {
+            box.setMinWidth(0.0);
+            box.setMinHeight(0.0);
+            box.getStyleClass().add("event-block");
+            box.setClip(clip);
+
+            titleLabel.getStyleClass().add("event-title");
+            titleLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
+            titleLabel.setMinWidth(0.0);
+
+            timeLabel.getStyleClass().add("event-time");
+            timeLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
+            timeLabel.setMinWidth(0.0);
+
+            box.setOnMouseEntered(ev -> {
+                if (event == null) {
+                    return;
+                }
+                box.toFront();
+                if (lazyTooltip == null) {
+                    lazyTooltip = new Tooltip(tooltipText);
+                    Tooltip.install(box, lazyTooltip);
+                } else if (!tooltipText.equals(lazyTooltip.getText())) {
+                    lazyTooltip.setText(tooltipText);
+                }
+            });
+
+            box.setOnMouseMoved(ev -> {
+                if (!canDragTiming) {
+                    box.setCursor(Cursor.HAND);
+                    return;
+                }
+                if (ev.getY() >= box.getHeight() - RESIZE_HANDLE_PX) {
+                    box.setCursor(Cursor.S_RESIZE);
+                } else {
+                    box.setCursor(Cursor.OPEN_HAND);
+                }
+            });
+
+            box.setOnMousePressed(ev -> {
+                if (event == null || slice == null || ev.getButton() != MouseButton.PRIMARY) {
+                    draggingPrimary = false;
+                    return;
+                }
+                ev.consume();
+                draggingPrimary = true;
+                pressSceneY = ev.getSceneY();
+                moved = false;
+                newStartMin = (int) slice.startMin;
+                newEndMin = (int) slice.endMin;
+                lastDraggedStart = (int) slice.startMin;
+                lastDraggedEnd = (int) slice.endMin;
+                resizing = canDragTiming && ev.getY() >= box.getHeight() - RESIZE_HANDLE_PX;
+            });
+
+            box.setOnMouseDragged(ev -> {
+                if (event == null || slice == null || !canDragTiming || !draggingPrimary
+                        || ev.getButton() == MouseButton.SECONDARY
+                        || ev.getButton() == MouseButton.MIDDLE
+                        || (!ev.isPrimaryButtonDown() && ev.getButton() != MouseButton.PRIMARY)) {
+                    return;
+                }
+                ev.consume();
+                double deltaY = ev.getSceneY() - pressSceneY;
+                if (Math.abs(deltaY) < 4.0 && !moved) {
+                    return;
+                }
+                moved = true;
+                int deltaMinutes = CalendarGridMath.snapMinutes15((int) Math.round((deltaY / hourHeight) * 60.0));
+
+                int candStart;
+                int candEnd;
+                if (resizing) {
+                    candStart = (int) slice.startMin;
+                    candEnd = CalendarGridMath.computeResizeEnd((int) slice.startMin, (int) slice.endMin, deltaMinutes);
+                } else {
+                    int[] movedRange = CalendarGridMath.computeDragMoveRange((int) slice.startMin, (int) slice.endMin, deltaMinutes);
+                    candStart = movedRange[0];
+                    candEnd = movedRange[1];
+                }
+
+                if (candStart == lastDraggedStart && candEnd == lastDraggedEnd) {
+                    return;
+                }
+                lastDraggedStart = candStart;
+                lastDraggedEnd = candEnd;
+                newStartMin = candStart;
+                newEndMin = candEnd;
+
+                double nextY = (candStart / 60.0) * hourHeight;
+                double nextH = Math.max(18.0, ((candEnd - candStart) / 60.0) * hourHeight);
+                box.setLayoutY(nextY);
+                box.setPrefHeight(nextH);
+                box.setMaxHeight(nextH);
+                clip.setHeight(nextH);
+                timeLabel.setText(TimeDisplayFormat.formatRange(
+                        CalendarGridMath.minutesToTime(candStart),
+                        CalendarGridMath.minutesToTime(candEnd),
+                        use24HourFormat));
+            });
+
+            box.setOnMouseReleased(ev -> {
+                if (event == null || slice == null || ev.getButton() != MouseButton.PRIMARY) {
+                    return;
+                }
+                draggingPrimary = false;
+                ev.consume();
+                CalendarEvent currentEventRef = event;
+                DaySlice currentSliceRef = slice;
+                LocalDate currentDayRef = day;
+                List<CalendarEvent> currentClusterRef = clusterEvents;
+                if (moved && canDragTiming && (newStartMin != currentSliceRef.startMin || newEndMin != currentSliceRef.endMin)) {
+                    CalendarEvent updated = new CalendarEvent(
+                            currentEventRef.getId(),
+                            currentEventRef.getUid(),
+                            currentEventRef.getTitle(),
+                            currentDayRef.atTime(CalendarGridMath.minutesToTime(newStartMin)),
+                            currentDayRef.atTime(CalendarGridMath.minutesToTime(newEndMin)),
+                            currentEventRef.getCategory(),
+                            currentEventRef.getSource(),
+                            currentEventRef.getNotes(),
+                            currentEventRef.getCalendarId(),
+                            currentEventRef.getColor()
+                    );
+                    if (onEventTimesChanged != null) {
+                        onEventTimesChanged.accept(updated);
+                    }
+                    return;
+                }
+                box.toFront();
+                if (currentClusterRef != null && currentClusterRef.size() > 1 && onEventGroupSelected != null) {
+                    if (onEventSelected != null) {
+                        onEventSelected.accept(currentEventRef);
+                    }
+                    onEventGroupSelected.accept(currentClusterRef);
+                } else if (onEventSelected != null) {
+                    onEventSelected.accept(currentEventRef);
+                }
+                if (ev.getClickCount() == 2 && onEventEditRequested != null) {
+                    Platform.runLater(() -> onEventEditRequested.accept(currentEventRef));
+                }
+            });
+        }
+
+        void bind(DaySlice nextSlice,
+                  LocalDate nextDay,
+                  double x,
+                  double y,
+                  double width,
+                  double height,
+                  String colorClass,
+                  boolean selected,
+                  List<CalendarEvent> nextClusterEvents) {
+            this.slice = nextSlice;
+            this.event = nextSlice.event;
+            this.day = nextDay;
+            this.clusterEvents = nextClusterEvents;
+            this.canDragTiming = event.getId() > 0
+                    && event.getStartTime().toLocalDate().equals(event.getEndTime().toLocalDate());
+            this.draggingPrimary = false;
+            this.moved = false;
+            this.resizing = false;
+            this.newStartMin = (int) nextSlice.startMin;
+            this.newEndMin = (int) nextSlice.endMin;
+            this.lastDraggedStart = (int) nextSlice.startMin;
+            this.lastDraggedEnd = (int) nextSlice.endMin;
+
+            box.setUserData(event);
+            if (!colorClass.equals(boundColorClass)) {
+                if (!boundColorClass.isEmpty()) {
+                    box.getStyleClass().remove(boundColorClass);
+                }
+                box.getStyleClass().add(colorClass);
+                boundColorClass = colorClass;
+            }
+            if (selected != boundSelected) {
+                if (selected) {
+                    box.getStyleClass().add("event-selected");
+                } else {
+                    box.getStyleClass().remove("event-selected");
+                }
+                boundSelected = selected;
+            }
+
+            String timeRange = TimeDisplayFormat.formatRange(event.getStartTime(), event.getEndTime(), use24HourFormat);
+            boolean nextCompact = height < 34.0;
+            if (!childrenInitialized || nextCompact != compactMode) {
+                if (nextCompact) {
+                    box.getChildren().setAll(titleLabel);
+                } else {
+                    box.getChildren().setAll(titleLabel, timeLabel);
+                }
+                compactMode = nextCompact;
+                childrenInitialized = true;
+            }
+            if (nextCompact) {
+                titleLabel.setText(event.getTitle() + " · " + timeRange);
+                titleLabel.setWrapText(false);
+            } else {
+                titleLabel.setText(event.getTitle());
+                titleLabel.setWrapText(width >= 85.0);
+                timeLabel.setText(timeRange);
+            }
+
+            String hint = "double-click to edit";
+            if (canDragTiming) {
+                hint = "double-click to edit, drag to move/resize";
+            } else if (event.getSource() == EventSource.RECURRING) {
+                hint = "double-click to edit recurring rule";
+            }
+            this.tooltipText = event.getTitle() + " (" + timeRange + ") — " + hint;
+            if (lazyTooltip != null && !this.tooltipText.equals(lazyTooltip.getText())) {
+                lazyTooltip.setText(this.tooltipText);
+            }
+
+            box.setLayoutX(x);
+            box.setLayoutY(y);
+            box.setPrefWidth(width);
+            box.setMaxWidth(width);
+            box.setPrefHeight(height);
+            box.setMaxHeight(height);
+            clip.setWidth(Math.max(0.0, width));
             clip.setHeight(Math.max(0.0, height));
         }
-    }
 
-    private VBox buildEventCard(DaySlice slice,
-                                LocalDate day,
-                                double cardHeight,
-                                double cardWidth,
-                                List<CalendarEvent> clusterEvents,
-                                Label[] titleHolder) {
-        CalendarEvent event = slice.event;
-        boolean canDragTiming = event.getId() > 0
-                && event.getStartTime().toLocalDate().equals(event.getEndTime().toLocalDate());
-
-        VBox box = new VBox(1);
-        box.setMinWidth(0.0);
-        box.setUserData(event);
-        box.getStyleClass().add("event-block");
-        box.getStyleClass().add(resolveEventColorClass(event));
-        if (isSameOccurrence(selectedEvent, event)) {
-            box.getStyleClass().add("event-selected");
+        void resetForPool() {
+            this.draggingPrimary = false;
+            this.moved = false;
+            this.resizing = false;
+            this.event = null;
+            this.slice = null;
+            this.day = null;
+            this.clusterEvents = null;
+            box.setUserData(null);
         }
-
-        String timeRange = TimeDisplayFormat.formatRange(event.getStartTime(), event.getEndTime(), use24HourFormat);
-        Label timeLabel = new Label(timeRange);
-        timeLabel.getStyleClass().add("event-time");
-        timeLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
-        timeLabel.setMinWidth(0.0);
-
-        if (cardHeight < 34.0) {
-            Label compactLabel = new Label(event.getTitle() + " · " + timeRange);
-            compactLabel.getStyleClass().add("event-title");
-            compactLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
-            compactLabel.setWrapText(false);
-            compactLabel.setMinWidth(0.0);
-            if (titleHolder != null) {
-                titleHolder[0] = compactLabel;
-            }
-            box.getChildren().add(compactLabel);
-        } else {
-            Label title = new Label(event.getTitle());
-            title.getStyleClass().add("event-title");
-            title.setTextOverrun(OverrunStyle.ELLIPSIS);
-            title.setWrapText(cardWidth >= 85.0);
-            title.setMinWidth(0.0);
-            if (titleHolder != null) {
-                titleHolder[0] = title;
-            }
-            box.getChildren().addAll(title, timeLabel);
-        }
-
-        String hint = "double-click to edit";
-        if (canDragTiming) {
-            hint = "double-click to edit, drag to move/resize";
-        } else if (event.getSource() == EventSource.RECURRING) {
-            hint = "double-click to edit recurring rule";
-        }
-        Tooltip.install(box, new Tooltip(event.getTitle() + " (" + timeRange + ") — " + hint));
-
-        installCardMouseInteractions(box, timeLabel, slice, day, canDragTiming, clusterEvents);
-        renderedCards.add(box);
-        return box;
-    }
-
-    private void installCardMouseInteractions(VBox box,
-                                              Label timeLabel,
-                                              DaySlice slice,
-                                              LocalDate day,
-                                              boolean canDragTiming,
-                                              List<CalendarEvent> clusterEvents) {
-        CalendarEvent event = slice.event;
-        final boolean[] draggingPrimary = new boolean[]{false};
-        final boolean[] resizing = new boolean[]{false};
-        final boolean[] moved = new boolean[]{false};
-        final double[] pressSceneY = new double[]{0.0};
-        final int[] newStartMin = new int[]{(int) slice.startMin};
-        final int[] newEndMin = new int[]{(int) slice.endMin};
-        final int[] lastDraggedStart = new int[]{(int) slice.startMin};
-        final int[] lastDraggedEnd = new int[]{(int) slice.endMin};
-
-        box.setOnMouseMoved(ev -> {
-            if (!canDragTiming) {
-                box.setCursor(Cursor.HAND);
-                return;
-            }
-            if (ev.getY() >= box.getHeight() - RESIZE_HANDLE_PX) {
-                box.setCursor(Cursor.S_RESIZE);
-            } else {
-                box.setCursor(Cursor.OPEN_HAND);
-            }
-        });
-
-        box.setOnMousePressed(ev -> {
-            if (ev.getButton() != MouseButton.PRIMARY) {
-                draggingPrimary[0] = false;
-                return;
-            }
-            ev.consume();
-            draggingPrimary[0] = true;
-            pressSceneY[0] = ev.getSceneY();
-            moved[0] = false;
-            newStartMin[0] = (int) slice.startMin;
-            newEndMin[0] = (int) slice.endMin;
-            lastDraggedStart[0] = (int) slice.startMin;
-            lastDraggedEnd[0] = (int) slice.endMin;
-            resizing[0] = canDragTiming && ev.getY() >= box.getHeight() - RESIZE_HANDLE_PX;
-        });
-
-        box.setOnMouseDragged(ev -> {
-            if (!canDragTiming || !draggingPrimary[0]
-                    || ev.getButton() == MouseButton.SECONDARY
-                    || ev.getButton() == MouseButton.MIDDLE
-                    || (!ev.isPrimaryButtonDown() && ev.getButton() != MouseButton.PRIMARY)) {
-                return;
-            }
-            ev.consume();
-            double deltaY = ev.getSceneY() - pressSceneY[0];
-            if (Math.abs(deltaY) < 4.0 && !moved[0]) {
-                return;
-            }
-            moved[0] = true;
-            int deltaMinutes = CalendarGridMath.snapMinutes15((int) Math.round((deltaY / hourHeight) * 60.0));
-
-            int candStart;
-            int candEnd;
-            if (resizing[0]) {
-                candStart = (int) slice.startMin;
-                candEnd = CalendarGridMath.computeResizeEnd((int) slice.startMin, (int) slice.endMin, deltaMinutes);
-            } else {
-                int[] movedRange = CalendarGridMath.computeDragMoveRange((int) slice.startMin, (int) slice.endMin, deltaMinutes);
-                candStart = movedRange[0];
-                candEnd = movedRange[1];
-            }
-
-            if (candStart == lastDraggedStart[0] && candEnd == lastDraggedEnd[0]) {
-                return;
-            }
-            lastDraggedStart[0] = candStart;
-            lastDraggedEnd[0] = candEnd;
-            newStartMin[0] = candStart;
-            newEndMin[0] = candEnd;
-
-            double y = (candStart / 60.0) * hourHeight;
-            double h = Math.max(18.0, ((candEnd - candStart) / 60.0) * hourHeight);
-            box.setLayoutY(y);
-            box.setPrefHeight(h);
-            box.setMaxHeight(h);
-            updateCardClipHeight(box, h);
-            timeLabel.setText(TimeDisplayFormat.formatRange(
-                    CalendarGridMath.minutesToTime(candStart),
-                    CalendarGridMath.minutesToTime(candEnd),
-                    use24HourFormat));
-        });
-
-        box.setOnMouseReleased(ev -> {
-            if (ev.getButton() != MouseButton.PRIMARY) {
-                return;
-            }
-            draggingPrimary[0] = false;
-            ev.consume();
-            if (moved[0] && canDragTiming && (newStartMin[0] != slice.startMin || newEndMin[0] != slice.endMin)) {
-                CalendarEvent updated = new CalendarEvent(
-                        event.getId(),
-                        event.getUid(),
-                        event.getTitle(),
-                        day.atTime(CalendarGridMath.minutesToTime(newStartMin[0])),
-                        day.atTime(CalendarGridMath.minutesToTime(newEndMin[0])),
-                        event.getCategory(),
-                        event.getSource(),
-                        event.getNotes(),
-                        event.getCalendarId(),
-                        event.getColor()
-                );
-                if (onEventTimesChanged != null) {
-                    onEventTimesChanged.accept(updated);
-                }
-                return;
-            }
-            box.toFront();
-            if (clusterEvents != null && clusterEvents.size() > 1 && onEventGroupSelected != null) {
-                if (onEventSelected != null) {
-                    onEventSelected.accept(event);
-                }
-                onEventGroupSelected.accept(clusterEvents);
-            } else if (onEventSelected != null) {
-                onEventSelected.accept(event);
-            }
-            if (ev.getClickCount() == 2 && onEventEditRequested != null) {
-                Platform.runLater(() -> onEventEditRequested.accept(event));
-            }
-        });
     }
 
     private double clampY(double y) {
@@ -1240,14 +1328,22 @@ public class WeekGridView extends VBox {
 
     private static final class DayCardRef {
         final VBox card;
+        final PooledEventCard pooledCard;
         final boolean stacked;
         final int lane;
         final int totalLanes;
         final Label titleLabel;
         final boolean compactHeight;
 
-        DayCardRef(VBox card, boolean stacked, int lane, int totalLanes, Label titleLabel, boolean compactHeight) {
+        DayCardRef(VBox card,
+                   PooledEventCard pooledCard,
+                   boolean stacked,
+                   int lane,
+                   int totalLanes,
+                   Label titleLabel,
+                   boolean compactHeight) {
             this.card = card;
+            this.pooledCard = pooledCard;
             this.stacked = stacked;
             this.lane = lane;
             this.totalLanes = totalLanes;
