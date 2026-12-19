@@ -22,6 +22,8 @@ import javafx.scene.control.ListCell;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ToggleButton;
+import javafx.scene.control.ToggleGroup;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
@@ -135,7 +137,7 @@ public class EventDialog {
         if (existing != null && existing.getColor() != null) {
             initialColor = existing.getColor();
         }
-        ComboBox<EventColor> colorBox = createColorComboBox(EventColor.values(), initialColor);
+        ColorSwatchPicker colorPicker = new ColorSwatchPicker(EventColor.values(), initialColor);
 
         DatePicker datePicker = new DatePicker();
         datePicker.setMaxWidth(Double.MAX_VALUE);
@@ -202,27 +204,26 @@ public class EventDialog {
             detailsGrid.add(calendarBox, 1, dRow++);
         }
         detailsGrid.add(new Label("Color"), 0, dRow);
-        detailsGrid.add(colorBox, 1, dRow);
+        detailsGrid.add(colorPicker.getNode(), 1, dRow);
         GridPane.setHgrow(titleField, Priority.ALWAYS);
         GridPane.setHgrow(calendarBox, Priority.ALWAYS);
-        GridPane.setHgrow(colorBox, Priority.ALWAYS);
+        GridPane.setHgrow(colorPicker.getNode(), Priority.ALWAYS);
         VBox detailsCard = createSectionCard("DETAILS", detailsGrid);
+
+        HBox timeRangeRow = buildTimeRangeRow(startField, endField);
+        HBox durationChipsRow = buildDurationChipsRow(startField, endField);
 
         GridPane scheduleGrid = createFormGrid();
         int sRow = 0;
         scheduleGrid.add(new Label("Date"), 0, sRow);
         scheduleGrid.add(datePicker, 1, sRow++);
-        scheduleGrid.add(new Label("Start (HH:mm)"), 0, sRow);
-        scheduleGrid.add(startField, 1, sRow++);
-        scheduleGrid.add(new Label("End (HH:mm)"), 0, sRow);
-        scheduleGrid.add(endField, 1, sRow++);
+        scheduleGrid.add(new Label("Time (HH:mm)"), 0, sRow);
+        scheduleGrid.add(new VBox(6, timeRangeRow, durationChipsRow), 1, sRow++);
         if (existing == null) {
             scheduleGrid.add(new Label("Recurrence"), 0, sRow);
             scheduleGrid.add(new VBox(8, repeatWeeklyCheck, daysRow), 1, sRow);
         }
         GridPane.setHgrow(datePicker, Priority.ALWAYS);
-        GridPane.setHgrow(startField, Priority.ALWAYS);
-        GridPane.setHgrow(endField, Priority.ALWAYS);
         VBox scheduleCard = createSectionCard("SCHEDULE", scheduleGrid);
 
         VBox notesCard = createSectionCard("NOTES", notesArea);
@@ -239,10 +240,7 @@ public class EventDialog {
         saveBtn.addEventFilter(ActionEvent.ACTION, ev -> {
             try {
                 long chosenCalId = resolveCalendarId(calendarBox, fallbackCalId);
-                EventColor chosenColor = colorBox.getValue();
-                if (chosenColor == null) {
-                    chosenColor = EventColor.DEFAULT;
-                }
+                EventColor chosenColor = colorPicker.getSelectedColor();
                 EventCategory preservedCat = EventCategory.GENERAL;
                 if (existing != null) {
                     preservedCat = existing.getCategory();
@@ -320,9 +318,11 @@ public class EventDialog {
 
         TextField titleField = new TextField(existing.getTitle());
         ComboBox<CalendarLayer> calendarBox = createCalendarComboBox(calendars, existing.getCalendarId());
-        ComboBox<EventColor> colorBox = createColorComboBox(EventColor.values(), existing.getColor());
+        ColorSwatchPicker colorPicker = new ColorSwatchPicker(EventColor.values(), existing.getColor());
         TextField startField = new TextField(existing.getStartTime().format(EventFormValidator.TIME_DISPLAY_FMT));
+        startField.setPromptText("HH:mm (e.g. 09:00)");
         TextField endField = new TextField(existing.getEndTime().format(EventFormValidator.TIME_DISPLAY_FMT));
+        endField.setPromptText("HH:mm (e.g. 10:30)");
         TextArea notesArea = new TextArea(existing.getNotes());
         notesArea.setPrefRowCount(3);
         notesArea.setWrapText(true);
@@ -352,21 +352,20 @@ public class EventDialog {
             detailsGrid.add(calendarBox, 1, dRow++);
         }
         detailsGrid.add(new Label("Color"), 0, dRow);
-        detailsGrid.add(colorBox, 1, dRow);
+        detailsGrid.add(colorPicker.getNode(), 1, dRow);
         GridPane.setHgrow(titleField, Priority.ALWAYS);
         GridPane.setHgrow(calendarBox, Priority.ALWAYS);
-        GridPane.setHgrow(colorBox, Priority.ALWAYS);
+        GridPane.setHgrow(colorPicker.getNode(), Priority.ALWAYS);
         VBox detailsCard = createSectionCard("DETAILS", detailsGrid);
+
+        HBox timeRangeRow = buildTimeRangeRow(startField, endField);
+        HBox durationChipsRow = buildDurationChipsRow(startField, endField);
 
         GridPane scheduleGrid = createFormGrid();
         scheduleGrid.add(new Label("Days"), 0, 0);
         scheduleGrid.add(daysRow, 1, 0);
-        scheduleGrid.add(new Label("Start (HH:mm)"), 0, 1);
-        scheduleGrid.add(startField, 1, 1);
-        scheduleGrid.add(new Label("End (HH:mm)"), 0, 2);
-        scheduleGrid.add(endField, 1, 2);
-        GridPane.setHgrow(startField, Priority.ALWAYS);
-        GridPane.setHgrow(endField, Priority.ALWAYS);
+        scheduleGrid.add(new Label("Time (HH:mm)"), 0, 1);
+        scheduleGrid.add(new VBox(6, timeRangeRow, durationChipsRow), 1, 1);
         VBox scheduleCard = createSectionCard("SCHEDULE", scheduleGrid);
 
         VBox notesCard = createSectionCard("NOTES", notesArea);
@@ -382,10 +381,7 @@ public class EventDialog {
         saveBtn.addEventFilter(ActionEvent.ACTION, ev -> {
             try {
                 long chosenCalId = resolveCalendarId(calendarBox, existing.getCalendarId());
-                EventColor chosenColor = colorBox.getValue();
-                if (chosenColor == null) {
-                    chosenColor = EventColor.DEFAULT;
-                }
+                EventColor chosenColor = colorPicker.getSelectedColor();
                 builtHolder[0] = EventFormValidator.buildRecurringRule(
                         existing,
                         titleField.getText(),
@@ -607,6 +603,117 @@ public class EventDialog {
             }
         }
         return days;
+    }
+
+    private static HBox buildTimeRangeRow(TextField startField, TextField endField) {
+        Label arrow = new Label("->");
+        arrow.getStyleClass().add("dim-label");
+        HBox.setHgrow(startField, Priority.ALWAYS);
+        HBox.setHgrow(endField, Priority.ALWAYS);
+        HBox row = new HBox(8, startField, arrow, endField);
+        row.setAlignment(Pos.CENTER_LEFT);
+        return row;
+    }
+
+    private static HBox buildDurationChipsRow(TextField startField, TextField endField) {
+        Button m30 = createDurationChip("30m", "durationChip_30m", 30, startField, endField);
+        Button h1 = createDurationChip("1h", "durationChip_1h", 60, startField, endField);
+        Button h15 = createDurationChip("1.5h", "durationChip_90m", 90, startField, endField);
+        Button h2 = createDurationChip("2h", "durationChip_2h", 120, startField, endField);
+        HBox row = new HBox(6, m30, h1, h15, h2);
+        row.setAlignment(Pos.CENTER_LEFT);
+        return row;
+    }
+
+    private static Button createDurationChip(String text,
+                                             String id,
+                                             int minutes,
+                                             TextField startField,
+                                             TextField endField) {
+        Button btn = new Button(text);
+        btn.setId(id);
+        btn.getStyleClass().add("lc-duration-chip");
+        btn.setFocusTraversable(false);
+        btn.setOnAction(e -> applyQuickDuration(startField, endField, minutes));
+        return btn;
+    }
+
+    private static void applyQuickDuration(TextField startField, TextField endField, int durationMinutes) {
+        LocalTime start;
+        try {
+            start = EventFormValidator.parseTime(startField.getText());
+        } catch (IllegalArgumentException ex) {
+            start = LocalTime.of(9, 0);
+            startField.setText(start.format(EventFormValidator.TIME_DISPLAY_FMT));
+        }
+        int startMin = start.getHour() * 60 + start.getMinute();
+        int clampedEndMin = Math.min(23 * 60 + 59, startMin + durationMinutes);
+        if (clampedEndMin <= startMin) {
+            clampedEndMin = Math.min(23 * 60 + 59, startMin + 15);
+        }
+        LocalTime end = LocalTime.of(clampedEndMin / 60, clampedEndMin % 60);
+        endField.setText(end.format(EventFormValidator.TIME_DISPLAY_FMT));
+    }
+
+    private static final class ColorSwatchPicker {
+        private final VBox container = new VBox(5);
+        private final ToggleGroup group = new ToggleGroup();
+        private final Label activeLabel = new Label();
+        private EventColor selected;
+
+        ColorSwatchPicker(EventColor[] palette, EventColor initial) {
+            if (initial != null) {
+                this.selected = initial;
+            } else if (palette.length > 0) {
+                this.selected = palette[0];
+            } else {
+                this.selected = EventColor.DEFAULT;
+            }
+            HBox swatchRow = new HBox(6);
+            swatchRow.setAlignment(Pos.CENTER_LEFT);
+            for (EventColor color : palette) {
+                ToggleButton btn = new ToggleButton();
+                btn.setId("colorSwatch_" + color.name());
+                btn.setToggleGroup(group);
+                btn.setUserData(color);
+                btn.getStyleClass().add("color-swatch-btn");
+                Region dot = new Region();
+                dot.setMinSize(14, 14);
+                dot.setPrefSize(14, 14);
+                dot.setMaxSize(14, 14);
+                dot.setStyle("-fx-background-color: " + color.getSwatchHex() + "; -fx-background-radius: 999;");
+                btn.setGraphic(dot);
+                btn.setTooltip(new Tooltip(color.getLabel()));
+                if (color == this.selected) {
+                    btn.setSelected(true);
+                }
+                swatchRow.getChildren().add(btn);
+            }
+            activeLabel.getStyleClass().add("dim-label");
+            activeLabel.setText(this.selected.getLabel());
+            group.selectedToggleProperty().addListener((obs, oldToggle, newToggle) -> {
+                if (newToggle == null) {
+                    if (oldToggle != null) {
+                        oldToggle.setSelected(true);
+                    }
+                    return;
+                }
+                Object data = newToggle.getUserData();
+                if (data instanceof EventColor chosen) {
+                    this.selected = chosen;
+                    activeLabel.setText(chosen.getLabel());
+                }
+            });
+            container.getChildren().addAll(swatchRow, activeLabel);
+        }
+
+        VBox getNode() {
+            return container;
+        }
+
+        EventColor getSelectedColor() {
+            return selected;
+        }
     }
 
     private static final class ColorSwatchCell extends ListCell<EventColor> {

@@ -792,6 +792,48 @@
     -fx-text-fill: #ffffff;
 }
 
+.lc-duration-chip {
+    -fx-background-color: -lc-inset;
+    -fx-border-color: -lc-field-border;
+    -fx-border-width: 1;
+    -fx-border-radius: 999;
+    -fx-background-radius: 999;
+    -fx-text-fill: -lc-label;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-padding: 3 10 3 10;
+    -fx-cursor: hand;
+}
+
+.lc-duration-chip:hover {
+    -fx-background-color: -lc-hover;
+    -fx-border-color: -lc-accent;
+    -fx-text-fill: -lc-text;
+}
+
+.color-swatch-btn {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-border-width: 2;
+    -fx-border-radius: 999;
+    -fx-background-radius: 999;
+    -fx-padding: 2;
+    -fx-min-width: 24;
+    -fx-pref-width: 24;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-cursor: hand;
+}
+
+.color-swatch-btn:hover {
+    -fx-background-color: -lc-hover;
+}
+
+.color-swatch-btn:selected {
+    -fx-border-color: -lc-accent;
+    -fx-background-color: -lc-inset;
+}
+
 /* Calendar Week Grid */
 .week-header {
     -fx-background-color: -lc-chrome;
