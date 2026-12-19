@@ -97,10 +97,22 @@ public class PdfRenderService implements AutoCloseable {
     private static final long MAX_RENDER_PIXELS = 950_000L;
     private static final long MAX_PDF_STREAM_MEMORY_BYTES = 4L * 1024L * 1024L;
     private static final int MAX_METADATA_CACHE_ENTRIES = 64;
+    private static final long STAT_CACHE_TTL_NANOS = 250_000_000L;
+
+    private static final class StatEntry {
+        final long lastModifiedMillis;
+        final long checkedAtNanos;
+
+        StatEntry(long lastModifiedMillis, long checkedAtNanos) {
+            this.lastModifiedMillis = lastModifiedMillis;
+            this.checkedAtNanos = checkedAtNanos;
+        }
+    }
 
     private final PdfPageCache pageCache;
     private final Object docsLock = new Object();
     private final Object metadataLock = new Object();
+    private final ConcurrentHashMap<Path, StatEntry> statCache = new ConcurrentHashMap<>();
     private final AtomicLong renderGeneration = new AtomicLong(0L);
     private final Set<CompletableFuture<Void>> pendingCloses = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
@@ -280,16 +292,34 @@ public class PdfRenderService implements AutoCloseable {
         if (isAborted(gen, cancelled)) {
             return null;
         }
-        Path normalized = validatePdfPath(pdfPath);
+        if (pdfPath == null) {
+            throw new IOException("PDF path cannot be null.");
+        }
+        Path normalized = pdfPath.toAbsolutePath().normalize();
+        int safePage = Math.max(0, pageIndex);
+        int bucket = toWidthBucket(targetWidthPx);
+        long fastMtime = resolveFreshMtimeForCacheHit(normalized);
+        if (fastMtime >= 0L) {
+            PdfPageCache.PageCacheKey fastKey = new PdfPageCache.PageCacheKey(normalized, fastMtime, safePage, bucket);
+            synchronized (pageCache) {
+                if (isAborted(gen, cancelled)) {
+                    return null;
+                }
+                WritableImage cached = pageCache.get(fastKey);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
+        normalized = validatePdfPath(pdfPath);
         long mtime = readModifiedMillis(normalized);
+        statCache.put(normalized, new StatEntry(mtime, System.nanoTime()));
         if (captureCurrentGen) {
             gen = renderGeneration.get();
         }
         if (isAborted(gen, cancelled)) {
             return null;
         }
-        int safePage = Math.max(0, pageIndex);
-        int bucket = toWidthBucket(targetWidthPx);
         PdfPageCache.PageCacheKey key = new PdfPageCache.PageCacheKey(normalized, mtime, safePage, bucket);
 
         synchronized (pageCache) {
@@ -354,6 +384,7 @@ public class PdfRenderService implements AutoCloseable {
             return;
         }
         Path normalized = pdfPath.toAbsolutePath().normalize();
+        statCache.remove(normalized);
         synchronized (metadataLock) {
             metadataCache.remove(normalized);
         }
@@ -375,6 +406,7 @@ public class PdfRenderService implements AutoCloseable {
         synchronized (metadataLock) {
             metadataCache.clear();
         }
+        statCache.clear();
         List<PdfDocHandle> toClose;
         synchronized (docsLock) {
             toClose = new ArrayList<>(openDocs.values());
@@ -415,6 +447,7 @@ public class PdfRenderService implements AutoCloseable {
         synchronized (metadataLock) {
             metadataCache.clear();
         }
+        statCache.clear();
     }
 
     public void closeAllDocuments() {
@@ -438,6 +471,7 @@ public class PdfRenderService implements AutoCloseable {
         synchronized (metadataLock) {
             metadataCache.clear();
         }
+        statCache.clear();
         closeAllDocuments();
         CompletableFuture<?>[] remaining = pendingCloses.toArray(new CompletableFuture[0]);
         if (remaining.length > 0) {
@@ -641,6 +675,17 @@ public class PdfRenderService implements AutoCloseable {
             throw new IOException("PDF file does not exist: " + normalized.getFileName());
         }
         return normalized;
+    }
+
+    private long resolveFreshMtimeForCacheHit(Path normalized) {
+        StatEntry entry = statCache.get(normalized);
+        if (entry == null) {
+            return -1L;
+        }
+        if (System.nanoTime() - entry.checkedAtNanos < STAT_CACHE_TTL_NANOS) {
+            return entry.lastModifiedMillis;
+        }
+        return -1L;
     }
 
     private long readModifiedMillis(Path normalized) {
