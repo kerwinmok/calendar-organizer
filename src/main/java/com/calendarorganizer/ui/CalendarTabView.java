@@ -901,13 +901,13 @@ public class CalendarTabView extends BorderPane {
     public void shiftWeek(int deltaWeeks) {
         currentWeekStart = currentWeekStart.plusWeeks(deltaWeeks);
         weekLabel.setText(getWeekRangeLabel());
-        refreshView();
+        refreshView(false);
     }
 
     public void goToday() {
         currentWeekStart = service.weekStartOf(LocalDate.now());
         weekLabel.setText(getWeekRangeLabel());
-        refreshView();
+        refreshView(false);
     }
 
     public LocalDate getCurrentWeekStart() {
@@ -924,6 +924,10 @@ public class CalendarTabView extends BorderPane {
     }
 
     public void refreshView() {
+        refreshView(true);
+    }
+
+    private void refreshView(boolean notifyDataChanged) {
         if (disposed) {
             return;
         }
@@ -934,6 +938,9 @@ public class CalendarTabView extends BorderPane {
                 return;
             }
             try {
+                if (notifyDataChanged) {
+                    service.invalidateCache();
+                }
                 List<CalendarLayer> calendars = service.findAllCalendars();
                 List<RecurringRule> rules = service.findAllRecurringRules();
                 List<CalendarEvent> events = service.getVisibleEventsForWeek(targetWeek, calendars, rules);
@@ -947,7 +954,7 @@ public class CalendarTabView extends BorderPane {
                     if (disposed || refreshSeq.get() != seq) {
                         return;
                     }
-                    applyLoadedWeekData(targetWeek, calendars, rules, events, colorMap, nameMap);
+                    applyLoadedWeekData(targetWeek, calendars, rules, events, colorMap, nameMap, notifyDataChanged);
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> {
@@ -966,6 +973,16 @@ public class CalendarTabView extends BorderPane {
                                      List<CalendarEvent> events,
                                      Map<Long, EventColor> colorMap,
                                      Map<Long, String> nameMap) {
+        applyLoadedWeekData(targetWeek, calendars, rules, events, colorMap, nameMap, true);
+    }
+
+    private void applyLoadedWeekData(LocalDate targetWeek,
+                                     List<CalendarLayer> calendars,
+                                     List<RecurringRule> rules,
+                                     List<CalendarEvent> events,
+                                     Map<Long, EventColor> colorMap,
+                                     Map<Long, String> nameMap,
+                                     boolean notifyDataChanged) {
         this.currentCalendars = calendars;
         this.cachedRules = rules;
         this.calendarColorMap = colorMap;
@@ -977,12 +994,15 @@ public class CalendarTabView extends BorderPane {
         weekGridView.setWeekData(targetWeek, events, selectedEvent, colorMap);
 
         updateSelectedPanel();
-        if (onDataChanged != null) {
+        if (notifyDataChanged && onDataChanged != null) {
             onDataChanged.run();
         }
     }
 
     private void syncCalendarsList(List<CalendarLayer> calendars) {
+        if (calendarsListMatches(calendars)) {
+            return;
+        }
         CalendarLayer previouslySelected = calendarsList.getSelectionModel().getSelectedItem();
         long prevId = -1L;
         if (previouslySelected != null) {
@@ -1007,6 +1027,24 @@ public class CalendarTabView extends BorderPane {
             updatingCalendarsList = false;
         }
         updateCalendarActionButtons();
+    }
+
+    private boolean calendarsListMatches(List<CalendarLayer> calendars) {
+        List<CalendarLayer> current = calendarsList.getItems();
+        if (current.size() != calendars.size()) {
+            return false;
+        }
+        for (int i = 0; i < current.size(); i++) {
+            CalendarLayer a = current.get(i);
+            CalendarLayer b = calendars.get(i);
+            if (a.getId() != b.getId()
+                    || a.isVisible() != b.isVisible()
+                    || a.getColor() != b.getColor()
+                    || !Objects.equals(a.getName(), b.getName())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void updateCalendarActionButtons() {

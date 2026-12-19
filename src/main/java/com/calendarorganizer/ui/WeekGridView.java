@@ -574,17 +574,20 @@ public class WeekGridView extends VBox {
         lastRelayoutWidth = bodyColumns.getWidth();
         renderedCards.clear();
         LocalDate today = effectiveToday();
+        List<List<DaySlice>> weekSlices = collectWeekSlices(weekStart);
         for (int d = 0; d < 7; d++) {
             lastColumnWidths[d] = dayColumns.get(d).getWidth();
-            slicesByDay.set(d, collectDaySlices(weekStart.plusDays(d)));
-            renderDay(d, today);
+            slicesByDay.set(d, weekSlices.get(d));
+            renderDay(d, today, true);
         }
     }
 
-    private void renderDay(int dayIndex, LocalDate today) {
+    private void renderDay(int dayIndex, LocalDate today, boolean bulkRender) {
         List<DayCardRef> existingRefs = cardsByDay.get(dayIndex);
-        for (DayCardRef ref : existingRefs) {
-            renderedCards.remove(ref.card);
+        if (!bulkRender) {
+            for (DayCardRef ref : existingRefs) {
+                renderedCards.remove(ref.card);
+            }
         }
         existingRefs.clear();
         List<ClusterMeta> clusterMetas = clustersByDay.get(dayIndex);
@@ -633,7 +636,7 @@ public class WeekGridView extends VBox {
             }
         }
         if (collapseFlipped) {
-            renderDay(d, today);
+            renderDay(d, today, false);
             return;
         }
         for (DayCardRef ref : cardsByDay.get(d)) {
@@ -642,13 +645,15 @@ public class WeekGridView extends VBox {
                 ref.card.setLayoutX(2.0);
                 ref.card.setPrefWidth(width);
                 ref.card.setMaxWidth(width);
+                updateCardClipWidth(ref.card, width);
             } else {
-                double xGap = 2.0;
+                double xGap = 3.0;
                 double laneWidth = Math.max(16.0, (colWidth - xGap * (ref.totalLanes + 1)) / ref.totalLanes);
                 double x = xGap + ref.lane * (laneWidth + xGap);
                 ref.card.setLayoutX(x);
                 ref.card.setPrefWidth(laneWidth);
                 ref.card.setMaxWidth(laneWidth);
+                updateCardClipWidth(ref.card, laneWidth);
                 if (ref.titleLabel != null && !ref.compactHeight) {
                     ref.titleLabel.setWrapText(laneWidth >= 85.0);
                 }
@@ -674,31 +679,51 @@ public class WeekGridView extends VBox {
         layer.getChildren().addAll(nowLine, nowDot);
     }
 
-    private List<DaySlice> collectDaySlices(LocalDate day) {
-        LocalDateTime dayStart = day.atStartOfDay();
-        LocalDateTime dayEnd = day.plusDays(1).atStartOfDay();
-        List<DaySlice> slices = new ArrayList<>();
-
+    private List<List<DaySlice>> collectWeekSlices(LocalDate start) {
+        List<List<DaySlice>> byDay = new ArrayList<>(7);
+        for (int d = 0; d < 7; d++) {
+            byDay.add(new ArrayList<>());
+        }
+        LocalDate end = start.plusDays(7);
         for (CalendarEvent event : currentEvents) {
-            if (!event.getEndTime().isAfter(dayStart) || !event.getStartTime().isBefore(dayEnd)) {
+            LocalDateTime evStart = event.getStartTime();
+            LocalDateTime evEnd = event.getEndTime();
+            if (!evEnd.isAfter(start.atStartOfDay()) || !evStart.isBefore(end.atStartOfDay())) {
                 continue;
             }
-            LocalDateTime sliceStart = event.getStartTime();
-            if (sliceStart.isBefore(dayStart)) {
-                sliceStart = dayStart;
+            LocalDate evStartDate = evStart.toLocalDate();
+            LocalDate evEndDate = evEnd.toLocalDate();
+            if (evEnd.toLocalTime().equals(LocalTime.MIDNIGHT) && evEndDate.isAfter(evStartDate)) {
+                evEndDate = evEndDate.minusDays(1);
             }
-            LocalDateTime sliceEnd = event.getEndTime();
-            if (sliceEnd.isAfter(dayEnd)) {
-                sliceEnd = dayEnd;
-            }
-            if (sliceEnd.isAfter(sliceStart)) {
-                long startMin = Duration.between(dayStart, sliceStart).toMinutes();
-                long endMin = Duration.between(dayStart, sliceEnd).toMinutes();
-                slices.add(new DaySlice(event, startMin, endMin));
+            int firstDayIdx = (int) Math.max(0L, java.time.temporal.ChronoUnit.DAYS.between(start, evStartDate));
+            int lastDayIdx = (int) Math.min(6L, java.time.temporal.ChronoUnit.DAYS.between(start, evEndDate));
+            for (int d = firstDayIdx; d <= lastDayIdx; d++) {
+                LocalDate day = start.plusDays(d);
+                long startMin;
+                if (evStartDate.isBefore(day)) {
+                    startMin = 0L;
+                } else {
+                    startMin = evStart.getHour() * 60L + evStart.getMinute();
+                }
+                long endMin;
+                if (evEndDate.isAfter(day) || (evEndDate.equals(day) && evEnd.toLocalTime().equals(LocalTime.MIDNIGHT) && evEnd.isAfter(day.atStartOfDay()))) {
+                    endMin = 24L * 60L;
+                } else {
+                    endMin = evEnd.getHour() * 60L + evEnd.getMinute();
+                }
+                if (endMin > startMin) {
+                    byDay.get(d).add(new DaySlice(event, startMin, endMin));
+                }
             }
         }
-        slices.sort(Comparator.comparingLong((DaySlice s) -> s.startMin).thenComparingLong(s -> s.endMin));
-        return slices;
+        for (int d = 0; d < 7; d++) {
+            List<DaySlice> daySlices = byDay.get(d);
+            if (daySlices.size() > 1) {
+                daySlices.sort(Comparator.comparingLong((DaySlice s) -> s.startMin).thenComparingLong(s -> s.endMin));
+            }
+        }
+        return byDay;
     }
 
     private void layoutDaySlices(int dayIndex, StackPane column, Pane layer, List<DaySlice> slices, LocalDate day) {
@@ -757,7 +782,7 @@ public class WeekGridView extends VBox {
 
             int totalLanes = Math.max(1, laneEnds.size());
             for (DaySlice slice : clusterSlices) {
-                double xGap = 2.0;
+                double xGap = 3.0;
                 double laneWidth = (colWidth - xGap * (totalLanes + 1)) / totalLanes;
                 if (laneWidth < 16.0) {
                     laneWidth = 16.0;
@@ -778,7 +803,7 @@ public class WeekGridView extends VBox {
                 box.setMaxWidth(laneWidth);
                 box.setPrefHeight(height);
                 box.setMaxHeight(height);
-                applyCardClip(box);
+                applyCardClip(box, laneWidth, height);
                 dayRefs.add(new DayCardRef(box, false, slice.lane, totalLanes, titleHolder[0], height < 34.0));
                 layer.getChildren().add(box);
             }
@@ -860,7 +885,7 @@ public class WeekGridView extends VBox {
         box.setMaxWidth(width);
         box.setPrefHeight(height);
         box.setMaxHeight(height);
-        applyCardClip(box);
+        applyCardClip(box, width, height);
 
         box.setOnMouseClicked(ev -> {
             if (ev.getButton() != MouseButton.PRIMARY) {
@@ -878,11 +903,21 @@ public class WeekGridView extends VBox {
         return box;
     }
 
-    private void applyCardClip(Region card) {
-        Rectangle clip = new Rectangle();
-        clip.widthProperty().bind(card.widthProperty());
-        clip.heightProperty().bind(card.heightProperty());
+    private void applyCardClip(Region card, double width, double height) {
+        Rectangle clip = new Rectangle(Math.max(0.0, width), Math.max(0.0, height));
         card.setClip(clip);
+    }
+
+    private void updateCardClipWidth(Region card, double width) {
+        if (card.getClip() instanceof Rectangle clip) {
+            clip.setWidth(Math.max(0.0, width));
+        }
+    }
+
+    private void updateCardClipHeight(Region card, double height) {
+        if (card.getClip() instanceof Rectangle clip) {
+            clip.setHeight(Math.max(0.0, height));
+        }
     }
 
     private VBox buildEventCard(DaySlice slice,
@@ -1028,6 +1063,7 @@ public class WeekGridView extends VBox {
             box.setLayoutY(y);
             box.setPrefHeight(h);
             box.setMaxHeight(h);
+            updateCardClipHeight(box, h);
             timeLabel.setText(TimeDisplayFormat.formatRange(
                     CalendarGridMath.minutesToTime(candStart),
                     CalendarGridMath.minutesToTime(candEnd),
@@ -1058,15 +1094,12 @@ public class WeekGridView extends VBox {
                 }
                 return;
             }
-            if (clusterEvents != null && clusterEvents.size() > 1 && (onEventGroupActivated != null || onEventGroupSelected != null)) {
+            box.toFront();
+            if (clusterEvents != null && clusterEvents.size() > 1 && onEventGroupSelected != null) {
                 if (onEventSelected != null) {
                     onEventSelected.accept(event);
                 }
-                if (onEventGroupActivated != null) {
-                    onEventGroupActivated.accept(clusterEvents, box);
-                } else {
-                    onEventGroupSelected.accept(clusterEvents);
-                }
+                onEventGroupSelected.accept(clusterEvents);
             } else if (onEventSelected != null) {
                 onEventSelected.accept(event);
             }

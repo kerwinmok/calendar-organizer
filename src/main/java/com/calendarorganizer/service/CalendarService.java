@@ -33,7 +33,9 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -55,12 +57,23 @@ public class CalendarService implements AutoCloseable {
     private static ThreadPoolExecutor httpExecutor;
     private static volatile HttpClient lazyHttpClient;
 
+    private static final int MAX_CACHED_WEEKS = 16;
+
     private final CalendarRepository repository;
     private final ScheduleParserService parserService;
     private final ParseResultMapper mapper;
     private final Scheduler scheduler;
     private final IcsParser icsParser;
     private final IcsExporter icsExporter;
+    private final Object cacheLock = new Object();
+    private List<CalendarLayer> cachedCalendars;
+    private List<RecurringRule> cachedRecurringRules;
+    private final Map<LocalDate, List<CalendarEvent>> cachedWeekEvents = new LinkedHashMap<>(24, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<LocalDate, List<CalendarEvent>> eldest) {
+            return size() > MAX_CACHED_WEEKS;
+        }
+    };
 
     public CalendarService(CalendarRepository repository) {
         this(repository, createSharedParserService(
@@ -228,6 +241,7 @@ public class CalendarService implements AutoCloseable {
 
         repository.saveEvents(targetedEvents);
         repository.saveRecurringRules(targetedRules);
+        invalidateCache();
 
         return new ApplySentenceResult(
                 parseResult,
@@ -251,14 +265,37 @@ public class CalendarService implements AutoCloseable {
 
         ScheduleResult result = scheduler.scheduleWeek(weekStart, existing, rules, goals, prefs);
         repository.saveEvents(result.getScheduledEvents());
+        invalidateCache();
         return result;
     }
 
+    public void invalidateCache() {
+        synchronized (cacheLock) {
+            cachedCalendars = null;
+            cachedRecurringRules = null;
+            cachedWeekEvents.clear();
+        }
+    }
+
+    void invalidateCacheForTest() {
+        invalidateCache();
+    }
+
     public List<CalendarEvent> getEventsForWeek(LocalDate weekStart) {
-        return getEventsForWeek(weekStart, repository.findAllRecurringRules());
+        return getEventsForWeek(weekStart, findAllRecurringRules());
     }
 
     public List<CalendarEvent> getEventsForWeek(LocalDate weekStart, List<RecurringRule> preloadedRules) {
+        boolean canUseCache = false;
+        synchronized (cacheLock) {
+            if (preloadedRules == null || preloadedRules == cachedRecurringRules) {
+                canUseCache = true;
+                List<CalendarEvent> cached = cachedWeekEvents.get(weekStart);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
         List<CalendarEvent> combined = new ArrayList<>();
         combined.addAll(repository.findEventsInRange(
                 weekStart.atStartOfDay(),
@@ -275,7 +312,15 @@ public class CalendarService implements AutoCloseable {
             combined.addAll(rule.expandForRange(weekStart, weekEndDay));
         }
         combined.sort(Comparator.comparing(CalendarEvent::getStartTime).thenComparing(CalendarEvent::getEndTime));
-        return combined;
+        List<CalendarEvent> snapshot = List.copyOf(combined);
+        if (canUseCache) {
+            synchronized (cacheLock) {
+                if (preloadedRules == null || preloadedRules == cachedRecurringRules) {
+                    cachedWeekEvents.put(weekStart, snapshot);
+                }
+            }
+        }
+        return snapshot;
     }
 
     public List<CalendarEvent> getVisibleEventsForWeek(LocalDate weekStart,
@@ -336,6 +381,7 @@ public class CalendarService implements AutoCloseable {
         }
         repository.upsertEventsByUid(targetedEvents);
         repository.saveRecurringRules(targetedRules);
+        invalidateCache();
         return new IcsImportSummary(targetedEvents.size(), targetedRules.size(), parsed.getWarnings());
     }
 
@@ -346,7 +392,18 @@ public class CalendarService implements AutoCloseable {
     }
 
     public List<RecurringRule> findAllRecurringRules() {
-        return repository.findAllRecurringRules();
+        synchronized (cacheLock) {
+            if (cachedRecurringRules != null) {
+                return cachedRecurringRules;
+            }
+        }
+        List<RecurringRule> loaded = List.copyOf(repository.findAllRecurringRules());
+        synchronized (cacheLock) {
+            if (cachedRecurringRules == null) {
+                cachedRecurringRules = loaded;
+            }
+            return cachedRecurringRules;
+        }
     }
 
     public List<ScheduleGoal> findAllGoals() {
@@ -364,54 +421,80 @@ public class CalendarService implements AutoCloseable {
 
     public void deleteEvent(long id) {
         repository.deleteEvent(id);
+        invalidateCache();
     }
 
     public CalendarEvent saveManualEvent(CalendarEvent event) {
-        return repository.saveEvent(event);
+        CalendarEvent saved = repository.saveEvent(event);
+        invalidateCache();
+        return saved;
     }
 
     public void updateEvent(CalendarEvent event) {
         repository.updateEvent(event);
+        invalidateCache();
     }
 
     public RecurringRule saveRecurringRule(RecurringRule rule) {
-        return repository.saveRecurringRule(rule);
+        RecurringRule saved = repository.saveRecurringRule(rule);
+        invalidateCache();
+        return saved;
     }
 
     public void deleteRecurringRule(long id) {
         repository.deleteRecurringRule(id);
+        invalidateCache();
     }
 
     public void updateRecurringRule(RecurringRule rule) {
         repository.updateRecurringRule(rule);
+        invalidateCache();
     }
 
     public List<CalendarLayer> findAllCalendars() {
-        return repository.findAllCalendars();
+        synchronized (cacheLock) {
+            if (cachedCalendars != null) {
+                return cachedCalendars;
+            }
+        }
+        List<CalendarLayer> loaded = List.copyOf(repository.findAllCalendars());
+        synchronized (cacheLock) {
+            if (cachedCalendars == null) {
+                cachedCalendars = loaded;
+            }
+            return cachedCalendars;
+        }
     }
 
     public CalendarLayer createCalendar(String name, EventColor color) {
-        return repository.createCalendar(name, color);
+        CalendarLayer created = repository.createCalendar(name, color);
+        invalidateCache();
+        return created;
     }
 
     public void updateCalendar(CalendarLayer layer) {
         repository.updateCalendar(layer);
+        invalidateCache();
     }
 
     public void setCalendarVisible(long id, boolean visible) {
         repository.setCalendarVisible(id, visible);
+        invalidateCache();
     }
 
     public void setOnlyCalendarVisible(long id) {
         repository.setOnlyCalendarVisible(id);
+        invalidateCache();
     }
 
     public void setAllCalendarsVisible(boolean visible) {
         repository.setAllCalendarsVisible(visible);
+        invalidateCache();
     }
 
     public void deleteCalendar(long deleteId, long fallbackCalendarId) {
         repository.deleteCalendarAndReassign(deleteId, fallbackCalendarId);
+        invalidateCache();
     }
 
     public void deleteGoal(long id) {
@@ -420,14 +503,19 @@ public class CalendarService implements AutoCloseable {
 
     public void clearScheduledEvents() {
         repository.deleteEventsBySource(EventSource.SCHEDULED);
+        invalidateCache();
     }
 
     public int clearPastEvents(LocalDate beforeDate) {
-        return repository.deleteEventsEndingBefore(beforeDate.atStartOfDay());
+        int removed = repository.deleteEventsEndingBefore(beforeDate.atStartOfDay());
+        invalidateCache();
+        return removed;
     }
 
     public StorageStats resetCalendarHistoryAndSettings() {
-        return repository.clearAllCalendarData();
+        StorageStats stats = repository.clearAllCalendarData();
+        invalidateCache();
+        return stats;
     }
 
     public StorageStats getStorageStats() {
@@ -435,7 +523,9 @@ public class CalendarService implements AutoCloseable {
     }
 
     public StorageStats optimizeAndCompact() {
-        return repository.optimizeDatabase();
+        StorageStats stats = repository.optimizeDatabase();
+        invalidateCache();
+        return stats;
     }
 
     public String loadTheme() {

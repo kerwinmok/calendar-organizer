@@ -46,8 +46,9 @@ public class DatabaseManager implements AutoCloseable {
         ensureParentDir();
         Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath.toAbsolutePath().normalize());
         try (Statement stmt = conn.createStatement()) {
-            stmt.execute("PRAGMA cache_size = -1000");
+            stmt.execute("PRAGMA cache_size = -4000");
             stmt.execute("PRAGMA temp_store = MEMORY");
+            stmt.execute("PRAGMA mmap_size = 67108864");
             stmt.execute("PRAGMA busy_timeout = 3000");
             stmt.execute("PRAGMA synchronous = NORMAL");
         } catch (SQLException ex) {
@@ -183,6 +184,7 @@ public class DatabaseManager implements AutoCloseable {
             ensureColumnExists(stmt, "events", "calendar_id", "INTEGER NOT NULL DEFAULT 1");
             ensureColumnExists(stmt, "events", "color", "TEXT NOT NULL DEFAULT ''");
             stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_events_time ON events(start_time, end_time)");
+            stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_events_end_time ON events(end_time, start_time)");
             stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_events_source ON events(source)");
             stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_events_calendar ON events(calendar_id)");
             stmt.executeUpdate(
