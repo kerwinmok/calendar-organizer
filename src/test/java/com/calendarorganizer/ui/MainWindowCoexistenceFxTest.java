@@ -7,11 +7,14 @@ import com.calendarorganizer.model.EventCategory;
 import com.calendarorganizer.model.EventColor;
 import com.calendarorganizer.model.EventSource;
 import com.calendarorganizer.service.AppExecutors;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleButton;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.HBox;
@@ -489,5 +492,122 @@ class MainWindowCoexistenceFxTest {
                 .toList();
         assertEquals(24, labels.size());
         return labels.get(hourIndex).getText();
+    }
+
+    @Test
+    void twoOverlappingEventsRenderSideBySideWhileThreeCollapseToStack(@TempDir Path tempDir) throws Exception {
+        showMainWindow(tempDir);
+        LocalDate monday = env.calendarService.weekStartOf(LocalDate.now());
+        LocalDate tuesday = monday.plusDays(1);
+        LocalDate wednesday = monday.plusDays(2);
+
+        env.calendarService.saveManualEvent(new CalendarEvent(
+                0L, "pair-1", "Pair One",
+                LocalDateTime.of(tuesday.getYear(), tuesday.getMonth(), tuesday.getDayOfMonth(), 10, 0),
+                LocalDateTime.of(tuesday.getYear(), tuesday.getMonth(), tuesday.getDayOfMonth(), 11, 0),
+                EventCategory.WORK, EventSource.MANUAL, "", 1L, EventColor.BLUE
+        ));
+        env.calendarService.saveManualEvent(new CalendarEvent(
+                0L, "pair-2", "Pair Two",
+                LocalDateTime.of(tuesday.getYear(), tuesday.getMonth(), tuesday.getDayOfMonth(), 10, 30),
+                LocalDateTime.of(tuesday.getYear(), tuesday.getMonth(), tuesday.getDayOfMonth(), 11, 30),
+                EventCategory.STUDY, EventSource.MANUAL, "", 1L, EventColor.GREEN
+        ));
+
+        env.calendarService.saveManualEvent(new CalendarEvent(
+                0L, "tri-1", "Tri One",
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 13, 0),
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 14, 0),
+                EventCategory.WORK, EventSource.MANUAL, "", 1L, EventColor.BLUE
+        ));
+        env.calendarService.saveManualEvent(new CalendarEvent(
+                0L, "tri-2", "Tri Two",
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 13, 15),
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 14, 15),
+                EventCategory.WORK, EventSource.MANUAL, "", 1L, EventColor.TEAL
+        ));
+        env.calendarService.saveManualEvent(new CalendarEvent(
+                0L, "tri-3", "Tri Three",
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 13, 30),
+                LocalDateTime.of(wednesday.getYear(), wednesday.getMonth(), wednesday.getDayOfMonth(), 14, 30),
+                EventCategory.WORK, EventSource.MANUAL, "", 1L, EventColor.AMBER
+        ));
+
+        FxTestSupport.runOnFx(() -> mainWindow.getCalendarTabView().refreshView());
+        FxTestSupport.awaitCondition(
+                "Pair and triple rendered",
+                () -> mainWindow.getScene().getRoot().lookupAll(".event-block").size() == 3
+                        && mainWindow.getScene().getRoot().lookupAll(".event-stack-block").size() == 1,
+                4000
+        );
+
+        FxTestSupport.runOnFx(() -> {
+            List<Node> nonStackBlocks = mainWindow.getScene().getRoot().lookupAll(".event-block")
+                    .stream()
+                    .filter(n -> !n.getStyleClass().contains("event-stack-block"))
+                    .toList();
+            assertEquals(2, nonStackBlocks.size());
+            double x0 = nonStackBlocks.get(0).getLayoutX();
+            double x1 = nonStackBlocks.get(1).getLayoutX();
+            assertTrue(Math.abs(x0 - x1) > 20.0, "2 overlapping events should sit side-by-side in separate lanes");
+        });
+    }
+
+    @Test
+    void eventDialogColorSwatchAndDurationChipSaveExpectedColorAndEndTime(@TempDir Path tempDir) throws Exception {
+        showMainWindow(tempDir);
+        LocalDate monday = env.calendarService.weekStartOf(LocalDate.now());
+        var resultHolder = new java.util.concurrent.atomic.AtomicReference<java.util.Optional<EventDialog.EventDialogResult>>();
+
+        FxTestSupport.runOnFx(() -> javafx.application.Platform.runLater(() -> {
+            java.util.Optional<EventDialog.EventDialogResult> res = EventDialog.showUnifiedEventDialog(
+                    stage,
+                    UiTheme.CHARCOAL,
+                    null,
+                    monday,
+                    java.time.LocalTime.of(14, 0),
+                    java.time.LocalTime.of(15, 0),
+                    List.of(),
+                    1L
+            );
+            resultHolder.set(res);
+        }));
+
+        FxTestSupport.awaitCondition(
+                "EventDialog window showing",
+                () -> javafx.stage.Window.getWindows().stream().anyMatch(w -> w != stage && w.isShowing()),
+                4000
+        );
+
+        FxTestSupport.runOnFx(() -> {
+            javafx.stage.Window modal = javafx.stage.Window.getWindows().stream()
+                    .filter(w -> w != stage && w.isShowing())
+                    .findFirst()
+                    .orElseThrow();
+            Scene dialogScene = modal.getScene();
+            TextField titleField = (TextField) dialogScene.getRoot().lookup(".text-field");
+            titleField.setText("Design Review");
+            ToggleButton pinkSwatch = (ToggleButton) dialogScene.lookup("#colorSwatch_PINK");
+            assertNotNull(pinkSwatch);
+            pinkSwatch.setSelected(true);
+            Button twoHourChip = (Button) dialogScene.lookup("#durationChip_2h");
+            assertNotNull(twoHourChip);
+            twoHourChip.fire();
+
+            Button saveBtn = dialogScene.getRoot().lookupAll(".button").stream()
+                    .filter(Button.class::isInstance)
+                    .map(Button.class::cast)
+                    .filter(b -> "Save".equals(b.getText()))
+                    .findFirst()
+                    .orElseThrow();
+            saveBtn.fire();
+        });
+
+        FxTestSupport.awaitCondition("EventDialog result captured", () -> resultHolder.get() != null, 4000);
+        EventDialog.EventDialogResult res = resultHolder.get().orElseThrow();
+        assertFalse(res.isRecurring());
+        assertEquals("Design Review", res.getEvent().getTitle());
+        assertEquals(EventColor.PINK, res.getEvent().getColor());
+        assertEquals(java.time.LocalTime.of(16, 0), res.getEvent().getEndTime().toLocalTime());
     }
 }
