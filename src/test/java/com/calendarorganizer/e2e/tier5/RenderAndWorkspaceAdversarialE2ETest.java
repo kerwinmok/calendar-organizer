@@ -167,7 +167,7 @@ public class RenderAndWorkspaceAdversarialE2ETest {
         for (double width : new double[]{360.0, 320.0}) {
             double targetStageWidth = FxTestHarness.callOnFxAndWait(() -> {
                 double chromeW = Math.max(0.0, localStage.getWidth() - localStage.getScene().getWidth());
-                double stageW = width + (chromeW > 0.0 ? chromeW : 16.0);
+                double stageW = width + chromeW;
                 localStage.setWidth(stageW);
                 return stageW;
             });
@@ -193,7 +193,7 @@ public class RenderAndWorkspaceAdversarialE2ETest {
         for (double width : new double[]{250.0, 230.0}) {
             double targetStageWidth = FxTestHarness.callOnFxAndWait(() -> {
                 double chromeW = Math.max(0.0, localStage.getWidth() - localStage.getScene().getWidth());
-                double stageW = width + (chromeW > 0.0 ? chromeW : 16.0);
+                double stageW = width + chromeW;
                 localRenderPane.setMaxWidth(width);
                 localRenderPane.resize(width, 500);
                 localStage.setWidth(stageW);
