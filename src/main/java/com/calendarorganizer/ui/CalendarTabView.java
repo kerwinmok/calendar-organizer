@@ -86,6 +86,8 @@ public class CalendarTabView extends BorderPane {
     private final HBox selectedNotesEditBar = new HBox(6);
     private final Button editEventButton = new Button("Edit");
     private final Button deleteEventButton = new Button("Delete");
+    private final Button focusSelectedEventBtn = new Button("Focus Timer");
+    private final FocusTimerPanel focusTimerPanel = new FocusTimerPanel();
 
     private final ListView<CalendarLayer> calendarsList = new ListView<>();
     private final Button addCalendarBtn = new Button("+ Calendar");
@@ -279,6 +281,15 @@ public class CalendarTabView extends BorderPane {
         deleteEventButton.setOnAction(e -> handleDeleteSelectedEvent());
         HBox selectedActions = new HBox(6, editEventButton, deleteEventButton);
 
+        focusSelectedEventBtn.setId("focusSelectedEventBtn");
+        focusSelectedEventBtn.setDisable(true);
+        focusSelectedEventBtn.setMaxWidth(Double.MAX_VALUE);
+        focusSelectedEventBtn.setOnAction(e -> {
+            if (selectedEvent != null) {
+                focusTimerPanel.startForEvent(selectedEvent);
+            }
+        });
+
         Label selectedSectionHeader = new Label("SELECTED EVENT");
         selectedSectionHeader.getStyleClass().add("inspector-section-title");
 
@@ -292,7 +303,8 @@ public class CalendarTabView extends BorderPane {
                 selectedMetaLabel,
                 selectedNotesArea,
                 selectedNotesEditBar,
-                selectedActions
+                selectedActions,
+                focusSelectedEventBtn
         );
         selectedBox.setPadding(new Insets(10, 12, 10, 12));
 
@@ -366,7 +378,9 @@ public class CalendarTabView extends BorderPane {
         VBox calendarsBox = new VBox(6, calendarsSectionHeader, calendarsList, calRowTop, calRowBottom);
         calendarsBox.setPadding(new Insets(10, 12, 12, 12));
 
-        VBox sections = new VBox(0, selectedBox, new Separator(), calendarsBox);
+        focusTimerPanel.setOnStatusChanged(this::publishStatus);
+
+        VBox sections = new VBox(0, selectedBox, new Separator(), focusTimerPanel, new Separator(), calendarsBox);
         sections.setFillWidth(true);
         VBox.setVgrow(sections, Priority.ALWAYS);
 
@@ -1355,11 +1369,16 @@ public class CalendarTabView extends BorderPane {
         return clusterContextMenu;
     }
 
+    public FocusTimerPanel getFocusTimerPanel() {
+        return focusTimerPanel;
+    }
+
     public void shutdown() {
         disposed = true;
         refreshSeq.incrementAndGet();
         inspectorRevealFade.stop();
         inspectorScroll.setOpacity(1.0);
+        focusTimerPanel.shutdown();
         weekGridView.shutdown();
         hideClusterContextMenu();
     }
@@ -1475,8 +1494,10 @@ public class CalendarTabView extends BorderPane {
             selectedNotesArea.setDisable(true);
             editEventButton.setDisable(true);
             deleteEventButton.setDisable(true);
+            focusSelectedEventBtn.setDisable(true);
             return;
         }
+        focusSelectedEventBtn.setDisable(false);
         selectedTitleLabel.setText(selectedEvent.getTitle());
         selectedTimeLabel.setText(selectedEvent.getStartTime().toLocalDate() + " "
                 + TimeDisplayFormat.formatTime(selectedEvent.getStartTime(), use24HourFormat) + " -> "
