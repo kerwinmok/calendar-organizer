@@ -1268,6 +1268,10 @@ public class CalendarTabView extends BorderPane {
         });
     }
 
+    void selectEvent(CalendarEvent event) {
+        onEventClicked(event);
+    }
+
     private void onEventClicked(CalendarEvent event) {
         clearClusterSelection();
         selectedEvent = event;
