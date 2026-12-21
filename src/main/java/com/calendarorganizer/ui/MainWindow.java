@@ -9,6 +9,7 @@ import com.calendarorganizer.llm.ParserMode;
 import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.CalendarService;
 import com.calendarorganizer.storage.StorageStats;
+import com.calendarorganizer.timer.TimerState;
 import javafx.animation.FadeTransition;
 import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
@@ -92,6 +93,7 @@ public class MainWindow extends BorderPane {
     private final Label coursePathBottomLabel = new Label();
 
     private final Label statusLabel = new Label("Ready.");
+    private final Button timerStatusPill = new Button();
     private final Label statsPill = new Label();
 
     private UiTheme activeTheme;
@@ -137,6 +139,7 @@ public class MainWindow extends BorderPane {
 
         this.calendarTabView.setOnStatusChanged(this::updateStatus);
         this.calendarTabView.setOnDataChanged(this::refreshFooter);
+        this.calendarTabView.getFocusTimerPanel().setOnStateChanged(this::refreshTimerStatusPill);
         this.calendarTabView.setOnInspectorVisibilityChanged(visible -> {
             if (visible && isRenderPaneOpen()) {
                 this.calendarTabView.setInspectorVisible(false);
@@ -421,6 +424,14 @@ public class MainWindow extends BorderPane {
         coursePathBottomLabel.setMinWidth(0);
         statusLabel.getStyleClass().add("status-label");
         statusLabel.setMinWidth(0);
+        timerStatusPill.setId("timerStatusPill");
+        timerStatusPill.getStyleClass().addAll("stats-pill", "timer-status-pill");
+        timerStatusPill.setMinWidth(Region.USE_PREF_SIZE);
+        timerStatusPill.setVisible(false);
+        timerStatusPill.setManaged(false);
+        timerStatusPill.setTooltip(new Tooltip("Click to open timer (or reset when finished)"));
+        timerStatusPill.setOnAction(e -> handleTimerStatusPillClicked());
+
         statsPill.getStyleClass().add("stats-pill");
         statsPill.setMinWidth(Region.USE_PREF_SIZE);
 
@@ -431,10 +442,52 @@ public class MainWindow extends BorderPane {
                 statusLabel,
                 spacer,
                 coursePathBottomLabel,
+                timerStatusPill,
                 statsPill);
         bottomBar.getStyleClass().add("lc-bottombar");
         bottomBar.setAlignment(Pos.CENTER_LEFT);
         return bottomBar;
+    }
+
+    private void handleTimerStatusPillClicked() {
+        FocusTimerPanel panel = calendarTabView.getFocusTimerPanel();
+        if (panel.getState() == TimerState.COMPLETED) {
+            panel.resetTimer();
+            return;
+        }
+        if (isRenderPaneOpen()) {
+            panel.toggleStartPause();
+            return;
+        }
+        if (activeMode != ViewMode.CALENDAR) {
+            switchToCalendar();
+        }
+        calendarTabView.setInspectorVisible(true);
+    }
+
+    private void refreshTimerStatusPill() {
+        if (shuttingDown) {
+            return;
+        }
+        FocusTimerPanel panel = calendarTabView.getFocusTimerPanel();
+        TimerState state = panel.getState();
+        if (state == TimerState.IDLE) {
+            timerStatusPill.setVisible(false);
+            timerStatusPill.setManaged(false);
+            timerStatusPill.setText("");
+            timerStatusPill.getStyleClass().remove("timer-status-pill-alert");
+            return;
+        }
+        timerStatusPill.setText(panel.getCompactSummary());
+        timerStatusPill.setVisible(true);
+        timerStatusPill.setManaged(true);
+        if (state == TimerState.COMPLETED) {
+            if (!timerStatusPill.getStyleClass().contains("timer-status-pill-alert")) {
+                timerStatusPill.getStyleClass().add("timer-status-pill-alert");
+            }
+        } else {
+            timerStatusPill.getStyleClass().remove("timer-status-pill-alert");
+        }
     }
 
     private void switchToCalendar() {
