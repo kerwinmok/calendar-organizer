@@ -34,7 +34,7 @@ Pre-built Windows bundles are published on the [**Releases page**](https://githu
 
 ## UI Themes, Settings & Cleanup
 
-Open **Settings** from the top-right bar to:
+Open **Settings** (the gear icon) from the top-right bar to:
 - Switch themes live between **System (Auto)** (default, follows Windows light/dark mode automatically), **Charcoal (Dark)**, **Midnight (OLED Dark)**, and **Paper (Light)**; the native Windows title bar updates to match both app dialogs and the active theme.
 - Optionally save a **Gemini API key** (stored locally, masked input) or configure a local **Ollama** host and model without touching terminal environment variables.
 - Inspect live SQLite counts, database disk size, and memory usage.
