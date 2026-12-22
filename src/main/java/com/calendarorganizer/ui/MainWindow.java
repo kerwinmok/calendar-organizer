@@ -9,7 +9,7 @@ import com.calendarorganizer.llm.ParserMode;
 import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.CalendarService;
 import com.calendarorganizer.storage.StorageStats;
-import com.calendarorganizer.timer.TimerState;
+import com.calendarorganizer.timer.PomodoroSettings;
 import javafx.animation.FadeTransition;
 import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
@@ -49,7 +49,8 @@ public class MainWindow extends BorderPane {
 
     private enum ViewMode {
         CALENDAR,
-        COURSES
+        COURSES,
+        TIMER
     }
 
     private static final double MIN_WIDTH_FOR_COURSE_RAIL_WITH_RENDER = 960.0;
@@ -58,9 +59,11 @@ public class MainWindow extends BorderPane {
     private final CourseManager courseManager;
     private final CourseExporter courseExporter;
     private final CalendarTabView calendarTabView;
+    private final TimerTabView timerTabView = new TimerTabView();
     private CourseTabView courseTabView;
     private CourseFilePreviewer sharedPreviewer;
     private LectureRenderPane lectureRenderPane;
+    private final Object timerSettingsSaveLock = new Object();
     private final AtomicLong statsRequestSeq = new AtomicLong(0L);
 
     private final StackPane mainContentHost = new StackPane();
@@ -71,6 +74,7 @@ public class MainWindow extends BorderPane {
     private final Button sidebarToggleBtn = new Button("Panel");
     private final Button calendarNavBtn = new Button("Calendar");
     private final Button coursesNavBtn = new Button("Courses");
+    private final Button timerNavBtn = new Button("Timer");
 
     private final TextField sentenceField = new TextField();
     private final ComboBox<ParserMode> parserModeBox = new ComboBox<>();
@@ -139,7 +143,9 @@ public class MainWindow extends BorderPane {
 
         this.calendarTabView.setOnStatusChanged(this::updateStatus);
         this.calendarTabView.setOnDataChanged(this::refreshFooter);
-        this.calendarTabView.getFocusTimerPanel().setOnStateChanged(this::refreshTimerStatusPill);
+        this.timerTabView.setOnStatusChanged(this::updateStatus);
+        this.timerTabView.setOnStateChanged(this::refreshTimerStatusPill);
+        this.timerTabView.setOnSettingsChanged(settings -> saveTimerSettingsAsync());
         this.calendarTabView.setOnInspectorVisibilityChanged(visible -> {
             if (visible && isRenderPaneOpen()) {
                 this.calendarTabView.setInspectorVisible(false);
@@ -194,6 +200,7 @@ public class MainWindow extends BorderPane {
         });
 
         applyTheme(activeTheme);
+        loadTimerSettingsAsync();
         Window.getWindows().addListener(popupThemeSyncListener);
         switchToCalendar();
     }
@@ -296,14 +303,18 @@ public class MainWindow extends BorderPane {
 
         calendarNavBtn.setId("navCalendarBtn");
         coursesNavBtn.setId("navCoursesBtn");
+        timerNavBtn.setId("navTimerBtn");
         calendarNavBtn.setMinWidth(Region.USE_PREF_SIZE);
         coursesNavBtn.setMinWidth(Region.USE_PREF_SIZE);
+        timerNavBtn.setMinWidth(Region.USE_PREF_SIZE);
         calendarNavBtn.getStyleClass().add("lc-segment");
         coursesNavBtn.getStyleClass().add("lc-segment");
+        timerNavBtn.getStyleClass().add("lc-segment");
         calendarNavBtn.setOnAction(e -> switchToCalendar());
         coursesNavBtn.setOnAction(e -> switchToCourses());
+        timerNavBtn.setOnAction(e -> switchToTimer());
 
-        HBox navGroup = new HBox(2, calendarNavBtn, coursesNavBtn);
+        HBox navGroup = new HBox(2, calendarNavBtn, coursesNavBtn, timerNavBtn);
         navGroup.getStyleClass().add("lc-segment-group");
 
         HBox leftCluster = new HBox(8, sidebarToggleBtn, navGroup);
@@ -429,8 +440,8 @@ public class MainWindow extends BorderPane {
         timerStatusPill.setMinWidth(Region.USE_PREF_SIZE);
         timerStatusPill.setVisible(false);
         timerStatusPill.setManaged(false);
-        timerStatusPill.setTooltip(new Tooltip("Click to open timer (or reset when finished)"));
-        timerStatusPill.setOnAction(e -> handleTimerStatusPillClicked());
+        timerStatusPill.setTooltip(new Tooltip("Open the Timer tab"));
+        timerStatusPill.setOnAction(e -> switchToTimer());
 
         statsPill.getStyleClass().add("stats-pill");
         statsPill.setMinWidth(Region.USE_PREF_SIZE);
@@ -449,44 +460,17 @@ public class MainWindow extends BorderPane {
         return bottomBar;
     }
 
-    private void handleTimerStatusPillClicked() {
-        FocusTimerPanel panel = calendarTabView.getFocusTimerPanel();
-        if (panel.getState() == TimerState.COMPLETED) {
-            panel.resetTimer();
-            return;
-        }
-        if (isRenderPaneOpen()) {
-            panel.toggleStartPause();
-            return;
-        }
-        if (activeMode != ViewMode.CALENDAR) {
-            switchToCalendar();
-        }
-        calendarTabView.setInspectorVisible(true);
-    }
-
     private void refreshTimerStatusPill() {
         if (shuttingDown) {
             return;
         }
-        FocusTimerPanel panel = calendarTabView.getFocusTimerPanel();
-        TimerState state = panel.getState();
-        if (state == TimerState.IDLE) {
-            timerStatusPill.setVisible(false);
-            timerStatusPill.setManaged(false);
-            timerStatusPill.setText("");
-            timerStatusPill.getStyleClass().remove("timer-status-pill-alert");
-            return;
-        }
-        timerStatusPill.setText(panel.getCompactSummary());
-        timerStatusPill.setVisible(true);
-        timerStatusPill.setManaged(true);
-        if (state == TimerState.COMPLETED) {
-            if (!timerStatusPill.getStyleClass().contains("timer-status-pill-alert")) {
-                timerStatusPill.getStyleClass().add("timer-status-pill-alert");
-            }
-        } else {
-            timerStatusPill.getStyleClass().remove("timer-status-pill-alert");
+        String summary = timerTabView.getCompactSummary();
+        timerStatusPill.setText(summary);
+        timerStatusPill.setVisible(!summary.isEmpty());
+        timerStatusPill.setManaged(!summary.isEmpty());
+        timerStatusPill.getStyleClass().remove("timer-status-pill-alert");
+        if (timerTabView.getSession().isNextPhaseReady()) {
+            timerStatusPill.getStyleClass().add("timer-status-pill-alert");
         }
     }
 
@@ -510,6 +494,46 @@ public class MainWindow extends BorderPane {
         updateModeVisibility();
         statusLabel.setText(calendarTabView.getLastStatus());
         refreshFooter();
+    }
+
+    private void switchToTimer() {
+        if (shuttingDown) {
+            return;
+        }
+        exitAnyFullScreen();
+        activeMode = ViewMode.TIMER;
+        if (courseTabView != null) {
+            courseTabView.flushPendingEdits();
+            courseTabView.releaseTransientCaches(!isRenderPaneOpen());
+        }
+        mainContentHost.getChildren().setAll(timerTabView);
+        playSubtleRevealFade(viewSwitchFade, timerTabView, 0.92, 1.0);
+        updateModeVisibility();
+        statusLabel.setText(timerTabView.getLastStatus());
+        refreshFooter();
+    }
+
+    private void loadTimerSettingsAsync() {
+        AppExecutors.ioExecutor().execute(() -> {
+            if (shuttingDown) {
+                return;
+            }
+            try {
+                PomodoroSettings saved = calendarService.loadPomodoroSettings();
+                Platform.runLater(() -> timerTabView.applySavedSettings(saved));
+            } catch (Exception ignored) {
+                // Defaults stay in place if the saved settings cannot be read.
+            }
+        });
+    }
+
+    private void saveTimerSettingsAsync() {
+        AppExecutors.ioExecutor().execute(() -> {
+            // Reading the latest value under the lock keeps overlapping saves from storing an older one.
+            synchronized (timerSettingsSaveLock) {
+                calendarService.savePomodoroSettings(timerTabView.getSession().getSettings());
+            }
+        });
     }
 
     private void switchToCourses() {
@@ -713,8 +737,8 @@ public class MainWindow extends BorderPane {
             courseTabView.setRenderOpenState(renderOpen);
         }
 
-        sidebarToggleBtn.setVisible(true);
-        sidebarToggleBtn.setManaged(true);
+        sidebarToggleBtn.setVisible(calendarMode || coursesMode);
+        sidebarToggleBtn.setManaged(calendarMode || coursesMode);
         sidebarToggleBtn.getStyleClass().removeAll("lc-segment-active", "lc-panel-suppressed");
         if (calendarMode) {
             sidebarToggleBtn.setDisable(false);
@@ -880,14 +904,17 @@ public class MainWindow extends BorderPane {
     private void updateModeVisibility() {
         calendarNavBtn.getStyleClass().remove("lc-segment-active");
         coursesNavBtn.getStyleClass().remove("lc-segment-active");
+        timerNavBtn.getStyleClass().remove("lc-segment-active");
 
         boolean calendarMode = activeMode == ViewMode.CALENDAR;
         boolean coursesMode = activeMode == ViewMode.COURSES;
 
         if (calendarMode) {
             calendarNavBtn.getStyleClass().add("lc-segment-active");
-        } else {
+        } else if (coursesMode) {
             coursesNavBtn.getStyleClass().add("lc-segment-active");
+        } else {
+            timerNavBtn.getStyleClass().add("lc-segment-active");
         }
 
         calendarCommandBox.setVisible(calendarMode);
@@ -986,6 +1013,7 @@ public class MainWindow extends BorderPane {
             Thread.currentThread().interrupt();
         } catch (Exception ignored) {
         }
+        timerTabView.shutdown();
         calendarTabView.shutdown();
         if (lectureRenderPane != null) {
             lectureRenderPane.releaseResources();
@@ -1057,6 +1085,7 @@ public class MainWindow extends BorderPane {
         }
         calendarTabView.setActiveTheme(resolved);
         UiTheme.applyToRoot(calendarTabView, resolved);
+        UiTheme.applyToRoot(timerTabView, resolved);
         if (courseTabView != null) {
             courseTabView.setActiveTheme(resolved);
             UiTheme.applyToRoot(courseTabView, resolved);
@@ -1167,6 +1196,10 @@ public class MainWindow extends BorderPane {
 
     CalendarTabView getCalendarTabView() {
         return calendarTabView;
+    }
+
+    TimerTabView getTimerTabView() {
+        return timerTabView;
     }
 
     CourseTabView getCourseTabView() {
