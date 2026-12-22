@@ -105,11 +105,19 @@ public final class WindowsTitleBar {
         }
         UiTheme resolved = resolveIfNeeded(theme);
         resolved.applyToDialog(dialog.getDialogPane());
+        EventHandler<DialogEvent> previousShowing = dialog.getOnShowing();
+        dialog.setOnShowing(ev -> {
+            if (previousShowing != null) {
+                previousShowing.handle(ev);
+            }
+            WindowReveal.hide(dialog.getDialogPane().getScene().getWindow());
+        });
         EventHandler<DialogEvent> previousShown = dialog.getOnShown();
         dialog.setOnShown(ev -> {
             if (previousShown != null) {
                 previousShown.handle(ev);
             }
+            WindowReveal.fadeInWhenRendered(dialog.getDialogPane().getScene().getWindow(), 160, null);
             String title = dialog.getTitle();
             if (title != null && !title.isBlank()) {
                 applyToWindowTitle(title, resolved);
