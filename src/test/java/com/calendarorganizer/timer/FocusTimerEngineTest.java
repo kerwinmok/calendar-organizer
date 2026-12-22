@@ -7,7 +7,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FocusTimerEngineTest {
@@ -23,7 +22,6 @@ class FocusTimerEngineTest {
         assertEquals(1500L, engine.getConfiguredDurationSeconds());
         assertEquals("25:00", engine.formatRemaining());
         assertEquals(0.0, engine.getProgress(), 1e-6);
-        assertFalse(engine.hasAttachedEvent());
     }
 
     @Test
@@ -80,15 +78,11 @@ class FocusTimerEngineTest {
     }
 
     @Test
-    void resetAndAttachAndClampBehaveCleanly() {
+    void resetAndClampBehaveCleanly() {
         AtomicLong clock = new AtomicLong(0L);
         FocusTimerEngine engine = new FocusTimerEngine(clock::get);
 
-        engine.attachToEvent("  CMPT 201 Study  ", 42L, "uid-42", 45L * 60L);
-        assertTrue(engine.hasAttachedEvent());
-        assertEquals("CMPT 201 Study", engine.getAttachedEventTitle());
-        assertEquals(42L, engine.getAttachedEventId());
-        assertEquals("uid-42", engine.getAttachedEventUid());
+        engine.setDurationSeconds(45L * 60L);
         assertEquals("45:00", engine.formatRemaining());
 
         engine.start();
@@ -97,12 +91,6 @@ class FocusTimerEngineTest {
         engine.reset();
 
         assertEquals(TimerState.IDLE, engine.getState());
-        assertEquals("45:00", engine.formatRemaining());
-        assertTrue(engine.hasAttachedEvent());
-
-        engine.clearAttachedEvent();
-        assertFalse(engine.hasAttachedEvent());
-        assertNull(engine.getAttachedEventTitle());
         assertEquals("45:00", engine.formatRemaining());
 
         engine.setDurationSeconds(0L);
