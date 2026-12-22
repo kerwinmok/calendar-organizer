@@ -1,9 +1,9 @@
 # calendar-organizer
 
-A local-first Windows desktop app with a calendar builder, built-in focus timer, and course organizer:
+A local-first Windows desktop app with a calendar builder, course organizer, and Pomodoro timer:
 
 1. **Calendar Builder**: Enter plain sentences like `"i work mon-thurs 7-6pm"` or `"i want to work out and study, i'm busy at 8pm for 2 hours, and i want to sleep at 12"`. Fixed blocks, recurring blocks, sleep hours, and workout/study goals are saved locally in SQLite and scheduled deterministically without overlaps. You can also **manually add, edit, and adjust timings like Google Calendar**: click-and-drag (or double-click) any empty slot to create an event, drag existing events up/down to move them, drag an event's bottom edge to resize its duration, double-click any event or recurring rule to edit its details (with inline description editing, color swatches, and quick duration chips), toggle between **12h and 24h** time display, and hold **`Ctrl + Scroll`** to zoom the calendar grid in and out. Backed by a read-through calendar cache, tuned SQLite settings, and pooled week-grid event cards with lazy tooltips. Supports importing Google Calendar `.ics` exports (from file or pasted text) and exporting back to `.ics`.
-2. **Built-in Focus Timer**: Integrated right inside the Calendar inspector (and visible as a compact status pill in the bottom bar while running across tabs). Supports **Start / Pause / Resume / Reset**, quick duration presets (`5m`, `15m`, `25m`, `45m`, `60m`), custom duration parsing (`25`, `15m`, `90s`, `1h 30m`, `05:30`, up to 12 hours), and one-click **Focus Timer** launch from any selected calendar event or study block. Uses a monotonic clock to prevent timer drift, stops its ticker completely while idle, and alerts you with both a pulsing visual highlight and a soft toggleable two-note chime (`Sound: On` / `Muted`).
+2. **Pomodoro Timer**: Its own top-level **Timer** tab that cycles through focus, short break, and long break phases (default `25` / `5` / `15` min, long break after 4 rounds). Supports **Start / Pause / Resume / Reset / Skip**, picking a phase directly, and tracking the current round and focus sessions done. When a phase ends it plays a soft two-note chime and waits for you to start the next one. Phase lengths (`25`, `90s`, `1h 30m`, `05:30`, up to 12 hours), rounds (1-12), and sound are saved between launches. The timer keeps running on other tabs, with a status pill in the bottom bar that opens the Timer tab. Uses a monotonic clock to prevent drift and stops its ticker while idle.
 3. **Course Organizer**: Organizes courses numerically by course number (for example `MATH 99`, `CMPT 201`, `STAT 201`, `CMPT 1000`) with real disk folders (`courses/CMPT-201/lectures/`, `notes/`, `coursework/`). Supports writing markdown notes, **dragging & dropping PowerPoint (`.pptx`/`.ppt`), PDF (`.pdf`), Word (`.docx`), or image files** directly into a course section, sorting files **alphabetically (A-Z / Z-A) or by timing (Newest first / Oldest first)**, **in-app built-in previews** (lazy virtualized PDF page scrolling with zero-stat cache hits, `< Prev` / `Next >` navigation, `-` / `+` / `Fit` and `Ctrl + Scroll` zoom, and automatic cache release on tab switch or exit, plus cached StAX-streamed `.pptx` slides + speaker notes + thumbnail, `.docx`/text preview, and image preview), a toggleable side-by-side **Render** / **Close Render** study view (with a course/section/file picker, page-by-page lazy rendering, zoom, non-truncating **`✕ Close`** button, and **Full** / `F11` / `Esc` toggle), plus one-click **Open File** and **Open Folder** buttons. Exports a single course or all courses into a `.zip` of clean markdown (`README.md`, normalized per-section `.md` files, and `combined.md`) ready to pass to another LLM for studying.
 
 ## Download & Run (Windows 10/11 — No Java Required)
@@ -23,11 +23,14 @@ Pre-built Windows bundles are published on the [**Releases page**](https://githu
 
 ## Screenshots
 
-### Calendar Builder & Focus Timer
-![Calendar Builder and Focus Timer View](docs/images/calendar-view.png)
+### Calendar Builder
+![Calendar Builder View](docs/images/calendar-view.png)
 
 ### Course Organizer
 ![Course Organizer View](docs/images/courses-view.png)
+
+### Pomodoro Timer
+![Pomodoro Timer View](docs/images/timer-view.png)
 
 ## UI Themes, Settings & Cleanup
 

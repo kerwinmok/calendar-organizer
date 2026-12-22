@@ -18,6 +18,7 @@ import com.calendarorganizer.scheduler.Scheduler;
 import com.calendarorganizer.storage.CalendarRepository;
 import com.calendarorganizer.storage.DatabaseManager;
 import com.calendarorganizer.storage.StorageStats;
+import com.calendarorganizer.timer.PomodoroSettings;
 import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -71,6 +72,21 @@ class CalendarServiceTest {
                 new IcsParser(ZoneId.of("America/Denver")),
                 new IcsExporter()
         );
+    }
+
+    @Test
+    void pomodoroSettingsDefaultRoundTripAndSurviveBadStoredValues() {
+        assertEquals(PomodoroSettings.DEFAULTS, service.loadPomodoroSettings());
+
+        PomodoroSettings custom = new PomodoroSettings(50L * 60L, 90L, 20L * 60L, 3, false);
+        service.savePomodoroSettings(custom);
+        assertEquals(custom, service.loadPomodoroSettings());
+
+        CalendarRepository repo = new CalendarRepository(db);
+        for (String bad : new String[]{"", "junk", "1,2,3", "a,b,c,d,true"}) {
+            repo.savePreference("pomodoro_settings", bad);
+            assertEquals(PomodoroSettings.DEFAULTS, service.loadPomodoroSettings(), "stored: " + bad);
+        }
     }
 
     @AfterEach

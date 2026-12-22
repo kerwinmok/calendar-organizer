@@ -21,6 +21,7 @@ import com.calendarorganizer.scheduler.ScheduleResult;
 import com.calendarorganizer.scheduler.Scheduler;
 import com.calendarorganizer.storage.CalendarRepository;
 import com.calendarorganizer.storage.StorageStats;
+import com.calendarorganizer.timer.PomodoroSettings;
 
 import java.io.IOException;
 import java.net.http.HttpClient;
@@ -52,6 +53,7 @@ public class CalendarService implements AutoCloseable {
     private static final String PREF_COURSE_SORT = "course_sort_order";
     private static final String PREF_WORKSPACE_LAYOUT = "workspace_layout";
     private static final String PREF_TIME_FORMAT_24H = "time_format_24h";
+    private static final String PREF_POMODORO = "pomodoro_settings";
 
     private static final Object HTTP_CLIENT_LOCK = new Object();
     private static ThreadPoolExecutor httpExecutor;
@@ -608,6 +610,14 @@ public class CalendarService implements AutoCloseable {
 
     public void saveUse24HourFormat(boolean use24Hour) {
         repository.savePreference(PREF_TIME_FORMAT_24H, Boolean.toString(use24Hour));
+    }
+
+    public PomodoroSettings loadPomodoroSettings() {
+        return PomodoroSettings.decode(repository.loadPreference(PREF_POMODORO, null));
+    }
+
+    public void savePomodoroSettings(PomodoroSettings settings) {
+        repository.savePreference(PREF_POMODORO, settings.encode());
     }
 
     public CompletableFuture<Void> saveUse24HourFormatAsync(boolean use24Hour) {

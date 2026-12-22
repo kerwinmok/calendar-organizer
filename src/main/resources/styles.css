@@ -1465,29 +1465,53 @@
     -fx-text-fill: #ffffff;
 }
 
-.focus-timer-section {
-    -fx-background-color: transparent;
+.timer-tab {
+    -fx-background-color: -lc-canvas;
 }
 
-.focus-timer-display {
+.timer-tab .scroll-pane,
+.timer-tab .scroll-pane > .viewport {
+    -fx-background-color: -lc-canvas;
+    -fx-background: -lc-canvas;
+}
+
+.timer-content {
+    -fx-padding: 24 20 24 20;
+}
+
+.timer-display {
     -fx-font-family: "Cascadia Mono", "Consolas", "SF Mono", monospace;
-    -fx-font-size: 25px;
+    -fx-font-size: 72px;
     -fx-font-weight: bold;
     -fx-text-fill: -lc-text;
 }
 
-.focus-timer-display.focus-timer-completed {
+.timer-display.timer-phase-ready {
     -fx-text-fill: -lc-caution;
 }
 
-.focus-timer-section.focus-timer-completed {
-    -fx-background-color: -lc-accent-soft;
+.timer-state-label {
+    -fx-font-size: 13px;
+    -fx-text-fill: -lc-dim;
+}
+
+.timer-controls .button {
+    -fx-font-size: 13px;
+    -fx-padding: 8 14 8 14;
+}
+
+.timer-settings-card {
+    -fx-background-color: -lc-inset;
+    -fx-border-color: -lc-field-border;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+    -fx-padding: 14;
 }
 
 .timer-progress-bar {
-    -fx-min-height: 3;
-    -fx-pref-height: 3;
-    -fx-max-height: 3;
+    -fx-min-height: 6;
+    -fx-pref-height: 6;
+    -fx-max-height: 6;
     -fx-padding: 0;
     -fx-background-color: transparent;
     -fx-background-insets: 0;
@@ -1505,40 +1529,6 @@
     -fx-background-radius: 2;
 }
 
-.focus-timer-completed .timer-progress-bar > .bar {
-    -fx-background-color: -lc-caution;
-}
-
-.timer-event-chip {
-    -fx-background-color: -lc-inset;
-    -fx-border-color: -lc-field-border;
-    -fx-border-radius: 6;
-    -fx-background-radius: 6;
-    -fx-padding: 3 6 3 8;
-}
-
-.timer-event-label {
-    -fx-font-size: 11.5px;
-    -fx-font-weight: bold;
-    -fx-text-fill: -lc-label;
-}
-
-.button.timer-detach-btn,
-.timer-detach-btn {
-    -fx-background-color: transparent;
-    -fx-border-color: transparent;
-    -fx-text-fill: -lc-dim;
-    -fx-padding: 0 5 0 5;
-    -fx-font-size: 11.5px;
-    -fx-background-radius: 4;
-}
-
-.button.timer-detach-btn:hover,
-.timer-detach-btn:hover {
-    -fx-background-color: -lc-hover;
-    -fx-text-fill: -lc-text;
-}
-
 .button.timer-mute-btn,
 .timer-mute-btn {
     -fx-background-color: transparent;
@@ -1554,12 +1544,6 @@
 .timer-mute-btn:hover {
     -fx-background-color: -lc-hover;
     -fx-text-fill: -lc-text;
-}
-
-.button.timer-preset-btn,
-.timer-preset-btn {
-    -fx-font-size: 11px;
-    -fx-padding: 3 2 3 2;
 }
 
 .button.timer-status-pill,

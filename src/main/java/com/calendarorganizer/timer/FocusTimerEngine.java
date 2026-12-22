@@ -29,10 +29,6 @@ public class FocusTimerEngine {
     private long endNanoTime;
     private TimerState state = TimerState.IDLE;
 
-    private String attachedEventTitle;
-    private long attachedEventId = -1L;
-    private String attachedEventUid;
-
     public FocusTimerEngine() {
         this(System::nanoTime);
     }
@@ -79,22 +75,6 @@ public class FocusTimerEngine {
         configuredDurationMillis = clamped * 1000L;
         remainingMillis = configuredDurationMillis;
         state = TimerState.IDLE;
-    }
-
-    public void attachToEvent(String title, long eventId, String eventUid, long durationSeconds) {
-        String normalizedTitle = title == null ? "" : title.trim();
-        this.attachedEventTitle = normalizedTitle.isEmpty() ? null : normalizedTitle;
-        this.attachedEventId = eventId;
-        String normalizedUid = eventUid == null ? "" : eventUid.trim();
-        this.attachedEventUid = normalizedUid.isEmpty() ? null : normalizedUid;
-        long effectiveSeconds = durationSeconds > 0L ? durationSeconds : DEFAULT_DURATION_SECONDS;
-        setDurationSeconds(effectiveSeconds);
-    }
-
-    public void clearAttachedEvent() {
-        this.attachedEventTitle = null;
-        this.attachedEventId = -1L;
-        this.attachedEventUid = null;
     }
 
     /**
@@ -146,22 +126,6 @@ public class FocusTimerEngine {
         }
         double elapsed = 1.0 - ((double) remainingMillis / (double) configuredDurationMillis);
         return Math.max(0.0, Math.min(1.0, elapsed));
-    }
-
-    public String getAttachedEventTitle() {
-        return attachedEventTitle;
-    }
-
-    public long getAttachedEventId() {
-        return attachedEventId;
-    }
-
-    public String getAttachedEventUid() {
-        return attachedEventUid;
-    }
-
-    public boolean hasAttachedEvent() {
-        return attachedEventTitle != null && !attachedEventTitle.isEmpty();
     }
 
     public String formatRemaining() {
