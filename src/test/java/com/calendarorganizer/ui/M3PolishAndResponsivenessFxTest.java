@@ -1958,9 +1958,16 @@ class M3PolishAndResponsivenessFxTest {
         assertNotNull(node, label + " should exist");
         assertTrue(node.isVisible() && node.isManaged(), label + " should be visible and managed");
         Bounds b = node.localToScene(node.getBoundsInLocal());
-        assertTrue(b.getMinX() >= -1.0, label + " minX < 0: " + b);
-        assertTrue(b.getMaxX() <= scene.getWidth() + 1.5,
-                label + " overflows scene width " + scene.getWidth() + ": maxX=" + b.getMaxX() + " bounds=" + b);
+        // Check where the node comes to rest, not where a reveal animation is currently drawing it.
+        double slide = 0.0;
+        for (Node n = node; n != null; n = n.getParent()) {
+            slide += n.getTranslateX();
+        }
+        double minX = b.getMinX() - slide;
+        double maxX = b.getMaxX() - slide;
+        assertTrue(minX >= -1.0, label + " minX < 0: " + minX + " bounds=" + b);
+        assertTrue(maxX <= scene.getWidth() + 1.5,
+                label + " overflows scene width " + scene.getWidth() + ": maxX=" + maxX + " bounds=" + b);
     }
 
     private static void assertSettingsControlsUnclipped(DialogPane dp) {
