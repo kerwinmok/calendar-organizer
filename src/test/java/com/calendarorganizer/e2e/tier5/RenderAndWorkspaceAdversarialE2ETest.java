@@ -165,14 +165,7 @@ public class RenderAndWorkspaceAdversarialE2ETest {
 
         // Normal mode at 360px (and 320px)
         for (double width : new double[]{360.0, 320.0}) {
-            double targetStageWidth = FxTestHarness.callOnFxAndWait(() -> {
-                double chromeW = Math.max(0.0, localStage.getWidth() - localStage.getScene().getWidth());
-                double stageW = width + chromeW;
-                localStage.setWidth(stageW);
-                return stageW;
-            });
-            FxTestHarness.waitUntilOnFx(() -> Math.abs(localStage.getWidth() - targetStageWidth) <= 5.0
-                            && localRenderPane.getWidth() <= width + 2.0,
+            FxTestHarness.waitUntilOnFx(() -> resizeStageToSceneWidth(width),
                     TIMEOUT_MS, "Normal stage resized to width " + width);
             FxTestHarness.pumpFxEvents(2);
             FxTestHarness.runOnFxAndWait(() -> {
@@ -191,16 +184,7 @@ public class RenderAndWorkspaceAdversarialE2ETest {
         // Embedded mode at 250px (and 230px)
         FxTestHarness.runOnFxAndWait(() -> localRenderPane.setEmbeddedMode(true));
         for (double width : new double[]{250.0, 230.0}) {
-            double targetStageWidth = FxTestHarness.callOnFxAndWait(() -> {
-                double chromeW = Math.max(0.0, localStage.getWidth() - localStage.getScene().getWidth());
-                double stageW = width + chromeW;
-                localRenderPane.setMaxWidth(width);
-                localRenderPane.resize(width, 500);
-                localStage.setWidth(stageW);
-                return stageW;
-            });
-            FxTestHarness.waitUntilOnFx(() -> Math.abs(localStage.getWidth() - targetStageWidth) <= 5.0
-                            && localRenderPane.getWidth() <= width + 2.0,
+            FxTestHarness.waitUntilOnFx(() -> resizeStageToSceneWidth(width),
                     TIMEOUT_MS, "Embedded stage resized to width " + width);
             FxTestHarness.pumpFxEvents(2);
             FxTestHarness.runOnFxAndWait(() -> {
@@ -215,6 +199,20 @@ public class RenderAndWorkspaceAdversarialE2ETest {
                         "refreshBtn overflowed toolbar at embedded width " + width + ": rb=" + rb + ", tb=" + tb);
             });
         }
+    }
+
+    /**
+     * Nudges the stage until its content is at least {@code width} and less than 1px over. Window chrome is
+     * re-measured on every call because the scene width can lag the stage width during a native resize, and
+     * ending up even slightly under a toolbar breakpoint hides the button this test looks for.
+     */
+    private boolean resizeStageToSceneWidth(double width) {
+        double sceneWidth = localStage.getScene().getWidth();
+        if (sceneWidth >= width && sceneWidth < width + 1.0 && localRenderPane.getWidth() == sceneWidth) {
+            return true;
+        }
+        localStage.setWidth(Math.ceil(localStage.getWidth() + width - sceneWidth));
+        return false;
     }
 
     @Test
