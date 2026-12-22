@@ -13,6 +13,7 @@ import com.calendarorganizer.timer.PomodoroSettings;
 import javafx.animation.FadeTransition;
 import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
+import javafx.animation.RotateTransition;
 import javafx.application.Platform;
 import javafx.collections.ListChangeListener;
 import javafx.geometry.Pos;
@@ -33,6 +34,8 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
+import javafx.scene.shape.FillRule;
+import javafx.scene.shape.SVGPath;
 import javafx.stage.Modality;
 import javafx.stage.PopupWindow;
 import javafx.stage.Stage;
@@ -53,6 +56,12 @@ public class MainWindow extends BorderPane {
         TIMER
     }
 
+    private static final double VIEW_SLIDE = 18.0;
+    private static final String GEAR_PATH = "M8.33 3.30 L8.64 0.90 L11.36 0.90 L11.67 3.30 L13.55 4.09 L15.47 2.60 L17.40 4.53 L15.91"
+            + " 6.45 L16.70 8.33 L19.10 8.64 L19.10 11.36 L16.70 11.67 L15.91 13.55 L17.40 15.47 L15.47"
+            + " 17.40 L13.55 15.91 L11.67 16.70 L11.36 19.10 L8.64 19.10 L8.33 16.70 L6.45 15.91 L4.53 "
+            + "17.40 L2.60 15.47 L4.09 13.55 L3.30 11.67 L0.90 11.36 L0.90 8.64 L3.30 8.33 L4.09 6.45 L"
+            + "2.60 4.53 L4.53 2.60 L6.45 4.09 Z M13 10 A3 3 0 1 0 7 10 A3 3 0 1 0 13 10 Z";
     private static final double MIN_WIDTH_FOR_COURSE_RAIL_WITH_RENDER = 960.0;
 
     private final CalendarService calendarService;
@@ -118,8 +127,9 @@ public class MainWindow extends BorderPane {
     private final PauseTransition titleBarAfterFullScreen = new PauseTransition(Duration.millis(140));
     private final PauseTransition fullScreenVerify = new PauseTransition(Duration.millis(100));
     private final Tooltip sidebarToggleTooltip = new Tooltip("Toggle side panel");
-    private final FadeTransition viewSwitchFade = new FadeTransition(Duration.millis(120));
-    private final FadeTransition renderRevealFade = new FadeTransition(Duration.millis(140));
+    private final RevealAnimation viewSwitchReveal = new RevealAnimation(260);
+    private final RevealAnimation renderReveal = new RevealAnimation(260);
+    private StartupIntro startupIntro;
     private final FadeTransition panelPulseFade = new FadeTransition(Duration.millis(150));
     private final ListChangeListener<Window> popupThemeSyncListener = change -> syncPopupThemes(getResolvedTheme());
 
@@ -332,9 +342,7 @@ public class MainWindow extends BorderPane {
         closeRenderBtn.setManaged(false);
         closeRenderBtn.setOnAction(e -> closeRenderPane());
 
-        Button settingsBtn = new Button("Settings");
-        settingsBtn.setId("settingsBtn");
-        settingsBtn.setMinWidth(Region.USE_PREF_SIZE);
+        Button settingsBtn = buildSettingsButton();
         settingsBtn.setOnAction(e -> openSettingsDialog());
 
         HBox rightCluster = new HBox(8, closeRenderBtn, calendarActionsBox, courseActionsBox, settingsBtn);
@@ -479,6 +487,7 @@ public class MainWindow extends BorderPane {
             return;
         }
         exitAnyFullScreen();
+        ViewMode previousMode = activeMode;
         activeMode = ViewMode.CALENDAR;
         if (courseTabView != null) {
             courseTabView.flushPendingEdits();
@@ -490,7 +499,7 @@ public class MainWindow extends BorderPane {
             calendarTabView.setInspectorVisible(false);
         }
         mainContentHost.getChildren().setAll(calendarTabView);
-        playSubtleRevealFade(viewSwitchFade, calendarTabView, 0.92, 1.0);
+        revealView(calendarTabView, previousMode);
         updateModeVisibility();
         statusLabel.setText(calendarTabView.getLastStatus());
         refreshFooter();
@@ -501,13 +510,14 @@ public class MainWindow extends BorderPane {
             return;
         }
         exitAnyFullScreen();
+        ViewMode previousMode = activeMode;
         activeMode = ViewMode.TIMER;
         if (courseTabView != null) {
             courseTabView.flushPendingEdits();
             courseTabView.releaseTransientCaches(!isRenderPaneOpen());
         }
         mainContentHost.getChildren().setAll(timerTabView);
-        playSubtleRevealFade(viewSwitchFade, timerTabView, 0.92, 1.0);
+        revealView(timerTabView, previousMode);
         updateModeVisibility();
         statusLabel.setText(timerTabView.getLastStatus());
         refreshFooter();
@@ -541,13 +551,14 @@ public class MainWindow extends BorderPane {
             return;
         }
         exitAnyFullScreen();
+        ViewMode previousMode = activeMode;
         activeMode = ViewMode.COURSES;
         CourseTabView view = ensureCourseTabView();
         if (isCourseRailSuppressedByRender() && view.isRailVisible()) {
             collapseCourseRailForRender();
         }
         mainContentHost.getChildren().setAll(view);
-        playSubtleRevealFade(viewSwitchFade, view, 0.92, 1.0);
+        revealView(view, previousMode);
         view.syncWithDiskOnTabActivated();
         view.ensureActivePreviewLoaded();
         updateModeVisibility();
@@ -659,7 +670,7 @@ public class MainWindow extends BorderPane {
         if (!renderFullScreen && !workspaceSplit.getItems().contains(lectureRenderPane)) {
             workspaceSplit.getItems().setAll(mainContentHost, lectureRenderPane);
             workspaceSplit.setDividerPositions(clampedDivider);
-            playSubtleRevealFade(renderRevealFade, lectureRenderPane, 0.0, 1.0);
+            renderReveal.play(lectureRenderPane, 0.0, 0.0);
             LectureRenderPane addedPane = lectureRenderPane;
             Platform.runLater(() -> {
                 if (!renderFullScreen && lectureRenderPane == addedPane && workspaceSplit.getItems().contains(addedPane)) {
@@ -681,11 +692,10 @@ public class MainWindow extends BorderPane {
         if (!renderFullScreen && workspaceSplit.getDividers().size() == 1) {
             savedSplitDivider = workspaceSplit.getDividers().get(0).getPosition();
         }
-        renderRevealFade.stop();
+        renderReveal.stop();
         LectureRenderPane paneToClose = this.lectureRenderPane;
         this.lectureRenderPane = null;
         if (paneToClose != null) {
-            paneToClose.setOpacity(1.0);
             paneToClose.setOnFullScreenToggle(null);
             paneToClose.setOnCloseRequested(null);
             paneToClose.setOnStatusChanged(null);
@@ -1002,8 +1012,11 @@ public class MainWindow extends BorderPane {
         statsRequestSeq.incrementAndGet();
         titleBarAfterFullScreen.stop();
         fullScreenVerify.stop();
-        stopAndResetFade(viewSwitchFade);
-        stopAndResetFade(renderRevealFade);
+        viewSwitchReveal.stop();
+        renderReveal.stop();
+        if (startupIntro != null) {
+            startupIntro.finish();
+        }
         stopAndResetFade(panelPulseFade);
         Window.getWindows().removeListener(popupThemeSyncListener);
         CompletableFuture<Void> pendingEdits = flushPendingEditsAsync();
@@ -1110,18 +1123,63 @@ public class MainWindow extends BorderPane {
         }
     }
 
-    private void playSubtleRevealFade(FadeTransition transition, Node target, double fromOpacity, double toOpacity) {
-        if (shuttingDown || target == null) {
+    /** Slides the new tab in from the side it sits on in the tab bar. */
+    private void revealView(Node view, ViewMode previousMode) {
+        if (shuttingDown || getScene() == null || previousMode == activeMode) {
             return;
         }
-        stopAndResetFade(transition);
-        target.setOpacity(fromOpacity);
-        transition.setNode(target);
-        transition.setFromValue(fromOpacity);
-        transition.setToValue(toOpacity);
-        transition.setInterpolator(Interpolator.EASE_OUT);
-        transition.setOnFinished(e -> target.setOpacity(1.0));
-        transition.playFromStart();
+        viewSwitchReveal.play(view, 0.0, activeMode.ordinal() > previousMode.ordinal() ? VIEW_SLIDE : -VIEW_SLIDE);
+    }
+
+    /**
+     * Shows the stage without a blank white frame and plays the startup animation.
+     */
+    public void showWithIntro(Stage stage) {
+        startupIntro = new StartupIntro(workspaceSplit, () -> {
+            getChildren().remove(startupIntro);
+            startupIntro = null;
+        });
+        getChildren().add(startupIntro);
+        WindowReveal.hide(stage);
+        stage.show();
+        applyNativeTitleBar();
+        WindowReveal.fadeInWhenRendered(stage, 240, () -> {
+            if (startupIntro != null) {
+                startupIntro.play();
+            }
+        });
+    }
+
+    @Override
+    protected void layoutChildren() {
+        super.layoutChildren();
+        if (startupIntro != null) {
+            startupIntro.resizeRelocate(0, 0, getWidth(), getHeight());
+        }
+    }
+
+    private static Button buildSettingsButton() {
+        SVGPath gear = new SVGPath();
+        gear.setContent(GEAR_PATH);
+        gear.setFillRule(FillRule.EVEN_ODD);
+        gear.getStyleClass().add("settings-gear");
+
+        Button button = new Button();
+        button.setId("settingsBtn");
+        button.getStyleClass().add("settings-icon-btn");
+        button.setGraphic(gear);
+        button.setAccessibleText("Settings");
+        button.setTooltip(new Tooltip("Settings"));
+        button.setMinWidth(Region.USE_PREF_SIZE);
+
+        RotateTransition turn = new RotateTransition(Duration.millis(320), gear);
+        turn.setInterpolator(RevealAnimation.EASE);
+        button.hoverProperty().addListener((obs, wasHover, isHover) -> {
+            turn.stop();
+            turn.setToAngle(isHover ? 45.0 : 0.0);
+            turn.play();
+        });
+        return button;
     }
 
     private void pulseSuppressedCue() {

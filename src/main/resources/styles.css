@@ -1578,3 +1578,24 @@
     -fx-text-fill: -lc-danger;
 }
 
+.lc-topbar .button.settings-icon-btn {
+    -fx-padding: 5 7 5 7;
+}
+
+.settings-gear {
+    -fx-fill: -lc-label;
+}
+
+.settings-icon-btn:hover .settings-gear {
+    -fx-fill: -lc-text;
+}
+
+.startup-intro {
+    -fx-background-color: -lc-canvas;
+}
+
+.startup-intro-title {
+    -fx-font-size: 17px;
+    -fx-font-weight: bold;
+    -fx-text-fill: -lc-text;
+}

@@ -43,8 +43,7 @@ public class MainApp extends Application {
         loadAppIcon(stage);
         stage.setScene(scene);
         stage.setOnCloseRequest(e -> root.shutdown());
-        stage.setOnShown(e -> root.applyNativeTitleBar());
-        stage.show();
+        root.showWithIntro(stage);
     }
 
     @Override
