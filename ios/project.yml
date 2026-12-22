@@ -1,0 +1,55 @@
+name: CalendarOrganizer
+options:
+  bundleIdPrefix: com.kerwinmok
+  deploymentTarget:
+    iOS: "26.0"
+packages:
+  CalendarCore:
+    path: CalendarCore
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  CalendarOrganizer:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: CalendarCore
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Calendar
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kerwinmok.calendarorganizer
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: false
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: false
+  UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: CalendarOrganizer
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.kerwinmok.calendarorganizer.uitests
+schemes:
+  CalendarOrganizer:
+    build:
+      targets:
+        CalendarOrganizer: all
+    test:
+      targets: [UITests]
