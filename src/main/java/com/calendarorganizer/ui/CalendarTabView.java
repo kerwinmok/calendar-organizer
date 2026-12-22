@@ -10,8 +10,6 @@ import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.ApplySentenceResult;
 import com.calendarorganizer.service.CalendarService;
 import com.calendarorganizer.service.IcsImportSummary;
-import javafx.animation.FadeTransition;
-import javafx.animation.Interpolator;
 import javafx.application.Platform;
 import javafx.concurrent.Task;
 import javafx.geometry.Insets;
@@ -46,7 +44,6 @@ import javafx.stage.FileChooser;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.stage.Window;
-import javafx.util.Duration;
 
 import java.io.File;
 import java.time.DayOfWeek;
@@ -74,7 +71,9 @@ public class CalendarTabView extends BorderPane {
     private final HBox weekHeaderBar;
     private final Label weekLabel = new Label();
     private final ScrollPane inspectorScroll;
-    private final FadeTransition inspectorRevealFade = new FadeTransition(Duration.millis(130));
+    private final RevealAnimation inspectorReveal = new RevealAnimation(240);
+    private final RevealAnimation weekReveal = new RevealAnimation(240);
+    private LocalDate shownWeekStart;
     private final AtomicLong refreshSeq = new AtomicLong(0L);
 
     private final Label clusterHeaderLabel = new Label("");
@@ -644,17 +643,10 @@ public class CalendarTabView extends BorderPane {
             return;
         }
         this.inspectorVisible = visible;
-        inspectorRevealFade.stop();
-        inspectorScroll.setOpacity(1.0);
+        inspectorReveal.stop();
         setRight(visible ? inspectorScroll : null);
         if (visible && !disposed) {
-            inspectorScroll.setOpacity(0.0);
-            inspectorRevealFade.setNode(inspectorScroll);
-            inspectorRevealFade.setFromValue(0.0);
-            inspectorRevealFade.setToValue(1.0);
-            inspectorRevealFade.setInterpolator(Interpolator.EASE_OUT);
-            inspectorRevealFade.setOnFinished(e -> inspectorScroll.setOpacity(1.0));
-            inspectorRevealFade.playFromStart();
+            inspectorReveal.play(inspectorScroll, 0.0, 18.0);
         }
         if (onInspectorVisibilityChanged != null) {
             onInspectorVisibilityChanged.accept(visible);
@@ -992,6 +984,10 @@ public class CalendarTabView extends BorderPane {
 
         reconcileSelectedCluster(events);
         weekGridView.setWeekData(targetWeek, events, selectedEvent, colorMap);
+        if (shownWeekStart != null && !shownWeekStart.equals(targetWeek)) {
+            weekReveal.play(weekGridView, 0.25, targetWeek.isAfter(shownWeekStart) ? 18.0 : -18.0);
+        }
+        shownWeekStart = targetWeek;
 
         updateSelectedPanel();
         if (notifyDataChanged && onDataChanged != null) {
@@ -1362,8 +1358,8 @@ public class CalendarTabView extends BorderPane {
     public void shutdown() {
         disposed = true;
         refreshSeq.incrementAndGet();
-        inspectorRevealFade.stop();
-        inspectorScroll.setOpacity(1.0);
+        inspectorReveal.stop();
+        weekReveal.stop();
         weekGridView.shutdown();
         hideClusterContextMenu();
     }

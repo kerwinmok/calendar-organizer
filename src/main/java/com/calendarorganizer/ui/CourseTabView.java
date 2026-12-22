@@ -10,8 +10,6 @@ import com.calendarorganizer.course.CourseSortOrder;
 import com.calendarorganizer.course.PdfRenderService;
 import com.calendarorganizer.service.AppExecutors;
 import com.calendarorganizer.service.CalendarService;
-import javafx.animation.FadeTransition;
-import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.concurrent.Task;
@@ -143,7 +141,7 @@ public class CourseTabView extends BorderPane {
             }
     );
     private final PauseTransition slowLoadHint = new PauseTransition(Duration.millis(120));
-    private final FadeTransition railRevealFade = new FadeTransition(Duration.millis(130));
+    private final RevealAnimation railReveal = new RevealAnimation(240);
     private PauseTransition pdfResizeDebounce;
     private int activePageIndex;
     private int activeTotalPages;
@@ -896,21 +894,14 @@ public class CourseTabView extends BorderPane {
             return;
         }
         this.railVisible = visible;
-        railRevealFade.stop();
-        coursesRail.setOpacity(1.0);
+        railReveal.stop();
         if (visible) {
             if (!splitPane.getItems().contains(coursesRail)) {
                 splitPane.getItems().add(0, coursesRail);
             }
             splitPane.setDividerPositions(0.22, 0.45);
             if (!disposed) {
-                coursesRail.setOpacity(0.0);
-                railRevealFade.setNode(coursesRail);
-                railRevealFade.setFromValue(0.0);
-                railRevealFade.setToValue(1.0);
-                railRevealFade.setInterpolator(Interpolator.EASE_OUT);
-                railRevealFade.setOnFinished(e -> coursesRail.setOpacity(1.0));
-                railRevealFade.playFromStart();
+                railReveal.play(coursesRail, 0.0, -18.0);
             }
             Platform.runLater(() -> {
                 if (railVisible && splitPane.getDividers().size() == 2) {
@@ -2019,8 +2010,7 @@ public class CourseTabView extends BorderPane {
         if (pdfResizeDebounce != null) {
             pdfResizeDebounce.stop();
         }
-        railRevealFade.stop();
-        coursesRail.setOpacity(1.0);
+        railReveal.stop();
         releasePreviewResources();
         previewer.cleanupAllPdfCaches();
     }
