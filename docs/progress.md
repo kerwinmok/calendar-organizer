@@ -42,3 +42,7 @@
   - All 65 JUnit 5 tests pass.
 - **What's next**:
   - Ready for everyday use; set `$env:GEMINI_API_KEY` or run local Ollama optionally for LLM sentence parsing.
+
+## Milestone 11: Pomodoro Timer Tab (Completed)
+- Moved the focus timer out of the Calendar inspector into its own `Timer` tab (`TimerTabView`) with focus, short break, and long break phases, saved settings, and a bottom-bar pill.
+- `PomodoroSession` replaces the single countdown and its calendar event link; covered by `PomodoroSessionTest` and `TimerTabFxTest`.
