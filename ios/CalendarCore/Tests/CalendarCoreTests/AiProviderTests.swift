@@ -65,6 +65,7 @@ final class AiProviderTests: XCTestCase {
         XCTAssertEqual(message(401, ""), "Gemini did not accept the key.")
         XCTAssertEqual(message(404, ""), "Gemini does not have that model.")
         XCTAssertEqual(message(429, ""), "Gemini says the key has reached its limit.")
+        XCTAssertEqual(message(503, ""), "Gemini is too busy right now.")
         XCTAssertEqual(message(500, ""), "Gemini returned error 500.")
         XCTAssertEqual(message(200, "{}"), "Gemini sent an empty answer.")
         XCTAssertThrowsError(try AiProvider.openai.result(status: 200, data: reply(.openai, "sorry"), reference: monday))

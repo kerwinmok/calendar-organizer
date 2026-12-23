@@ -20,7 +20,7 @@ public enum AiProvider: String, CaseIterable, Sendable {
     /// Each service's small, low-cost model. The person can type a different one.
     public var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-3.8-flash"
+        case .gemini: return "gemini-flash-lite-latest"
         case .openai: return "gpt-6-luna"
         case .claude: return "claude-haiku-5-5"
         }
@@ -75,6 +75,7 @@ public enum AiProvider: String, CaseIterable, Sendable {
             throw AiError("\(label) did not accept the key.")
         case 404: throw AiError("\(label) does not have that model.")
         case 402, 429: throw AiError("\(label) says the key has reached its limit.")
+        case 503, 529: throw AiError("\(label) is too busy right now.")
         default: throw AiError("\(label) returned error \(status).")
         }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let text = answer(in: root) else {
