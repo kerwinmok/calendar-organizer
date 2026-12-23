@@ -35,7 +35,7 @@ struct TimeGrid: View {
                 }
                 .onAppear {
                     let hour = days.contains(today) ? LocalStamp.now.time.hour - 2 : 8
-                    reader.scrollTo(min(max(hour, 0), 14), anchor: .top)
+                    reader.scrollTo(min(max(hour, 7), 14), anchor: .top)
                 }
             }
         }

@@ -41,8 +41,6 @@ final class AppUITests: XCTestCase {
             launch(sample: true, dark: name == "dark")
             XCTAssertTrue(event("Study block").waitForExistence(timeout: 10))
             XCTAssertEqual(events("Study block").count, 1)
-            app.swipeDown()
-            sleep(1)
             shot("\(name)-1-day")
             app.buttons["Week"].tap()
             sleep(1)
