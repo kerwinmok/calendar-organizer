@@ -63,7 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           xcodebuild test -project CalendarOrganizer.xcodeproj -scheme CalendarOrganizer \
             -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-            -resultBundlePath "$RUNNER_TEMP/result.xcresult" CODE_SIGNING_ALLOWED=NO 2>&1 \
+            -resultBundlePath "$RUNNER_TEMP/result.xcresult" CODE_SIGN_IDENTITY=- 2>&1 \
             | grep -vE '^\s*(cd|export|builtin-|/Applications)' | tee "$RUNNER_TEMP/out/screen-tests.txt"
       - name: Save screenshots
         if: always()
