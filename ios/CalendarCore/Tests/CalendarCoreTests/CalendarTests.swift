@@ -71,6 +71,17 @@ final class CalendarTests: XCTestCase {
         XCTAssertEqual(data.visibleEvents(from: monday, to: monday).map(\.title), ["a"])
     }
 
+    func testRecoloringAnEventOrAWholeSeries() {
+        var data = CalendarData()
+        data.add(RuleParser().parse("work weekdays 9-5, meeting today 6-7pm", reference: monday), calendarId: 2, color: .pink)
+        XCTAssertEqual([data.rules[0].color, data.events[0].color], [.pink, .pink])
+        let shown = data.visibleEvents(from: monday, to: monday)
+        data.setColor(.red, of: shown[0])
+        XCTAssertEqual([data.rules[0].color, data.events[0].color], [.red, .pink])
+        data.setColor(.green, of: shown[1])
+        XCTAssertEqual([data.rules[0].color, data.events[0].color], [.red, .green])
+    }
+
     func testDeletingACalendarKeepsItsEvents() {
         var data = CalendarData()
         data.save(event("a", ClockTime(9, 0), ClockTime(10, 0)))

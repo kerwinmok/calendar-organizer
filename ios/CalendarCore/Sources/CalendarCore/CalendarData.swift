@@ -60,14 +60,25 @@ public struct CalendarData: Codable, Hashable, Sendable {
 
     // MARK: Adding from text and files
 
-    public mutating func add(_ parsed: ParseResult, calendarId: Int) {
+    public mutating func add(_ parsed: ParseResult, calendarId: Int, color: EventColor = .calendarDefault) {
         for var event in parsed.events {
             event.calendarId = calendarId
+            event.color = color
             save(event)
         }
         for var rule in parsed.rules {
             rule.calendarId = calendarId
+            rule.color = color
             save(rule)
+        }
+    }
+
+    /// Recolors the event, or its whole series if it repeats.
+    public mutating func setColor(_ color: EventColor, of event: CalendarEvent) {
+        if let i = rules.firstIndex(where: { $0.id == event.ruleId }) {
+            rules[i].color = color
+        } else if let i = events.firstIndex(where: { $0.uid == event.uid }) {
+            events[i].color = color
         }
     }
 
