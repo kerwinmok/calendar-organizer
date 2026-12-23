@@ -50,11 +50,14 @@ struct CalendarScreen: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Text(selected.date, format: .dateTime.month(.wide).year())
-                .font(.title2.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .accessibilityAddTraits(.isHeader)
+            ViewThatFits(in: .horizontal) {
+                Text(selected.date, format: .dateTime.month(.wide).year())
+                Text(selected.date, format: .dateTime.month(.abbreviated).year())
+                Text(selected.date, format: .dateTime.month(.abbreviated))
+            }
+            .font(.title2.bold())
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
             Button("Today") { show(today, mode: mode) }
                 .disabled(days.contains(today))

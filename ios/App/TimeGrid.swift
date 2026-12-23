@@ -122,7 +122,7 @@ struct TimeGrid: View {
                 Rectangle().frame(height: 1.5)
             }
             .foregroundStyle(.red)
-            .offset(x: -3, y: CGFloat(LocalStamp.now.time.seconds) / 3600 * Self.hourHeight - 3.5)
+            .offset(y: CGFloat(LocalStamp.now.time.seconds) / 3600 * Self.hourHeight - 3.5)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -137,7 +137,7 @@ private struct EventCard: View {
 
     var body: some View {
         let color = model.data.color(of: event).color
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             color.frame(width: 3)
             VStack(alignment: .leading, spacing: 1) {
                 Text(event.title)

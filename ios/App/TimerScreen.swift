@@ -20,7 +20,7 @@ struct TimerScreen: View {
                     HStack {
                         Text("Round \(timer.round) of \(timer.settings.rounds)")
                         Spacer()
-                        Text("\(timer.completedFocusCount) focus done today")
+                        Text("\(timer.completedFocusCount) session\(timer.completedFocusCount == 1 ? "" : "s") today")
                     }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
