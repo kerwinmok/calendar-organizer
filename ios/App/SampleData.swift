@@ -1,6 +1,7 @@
 #if DEBUG
 import CalendarCore
 import Foundation
+import SwiftUI
 
 /// Made-up data for screenshots and UI tests. Not part of the installed app.
 enum SampleData {
@@ -8,12 +9,18 @@ enum SampleData {
     static func modelForTests() -> AppModel? {
         let env = ProcessInfo.processInfo.environment
         guard let name = env["UI_STORE"] else { return nil }
+        UserDefaults.standard.removeObject(forKey: "calendarMode")
         let model = AppModel(store: CalendarStore(file: .temporaryDirectory.appending(path: "ui-\(name).json")))
         if env["UI_SAMPLE"] != nil { model.change { fill(&$0) } }
         if let seconds = env["UI_FOCUS_SECONDS"].flatMap({ Int($0) }) {
             model.applyTimerSettings { $0.set(.focus, seconds: seconds) }
         }
         return model
+    }
+
+    /// The simulator ignores the system appearance setting in screen tests.
+    static var colorScheme: ColorScheme? {
+        ProcessInfo.processInfo.environment["UI_DARK"] == nil ? nil : .dark
     }
 
     private static func fill(_ data: inout CalendarData) {

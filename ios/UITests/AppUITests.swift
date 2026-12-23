@@ -5,16 +5,16 @@ final class AppUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        XCUIDevice.shared.appearance = .light
     }
 
-    private func launch(sample: Bool = false, focusSeconds: Int? = nil, store: String = UUID().uuidString, textSize: String? = nil) {
+    private func launch(sample: Bool = false, focusSeconds: Int? = nil, store: String = UUID().uuidString,
+                        textSize: String? = nil, dark: Bool = false) {
         app = XCUIApplication()
         app.launchEnvironment["UI_STORE"] = store
         if sample { app.launchEnvironment["UI_SAMPLE"] = "1" }
         if let focusSeconds { app.launchEnvironment["UI_FOCUS_SECONDS"] = "\(focusSeconds)" }
         if let textSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", textSize] }
-        app.launchArguments += ["-calendarMode", "Day"]
+        if dark { app.launchEnvironment["UI_DARK"] = "1" }
         app.launch()
     }
 
@@ -25,9 +25,11 @@ final class AppUITests: XCTestCase {
         add(picture)
     }
 
-    private func event(_ title: String) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title + ",")).firstMatch
+    private func events(_ title: String) -> XCUIElementQuery {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title + ","))
     }
+
+    private func event(_ title: String) -> XCUIElement { events(title).firstMatch }
 
     private func allowNotificationsIfAsked() {
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
@@ -35,13 +37,17 @@ final class AppUITests: XCTestCase {
     }
 
     func testScreenshots() {
-        for (name, style) in [("light", XCUIDevice.Appearance.light), ("dark", .dark)] {
-            XCUIDevice.shared.appearance = style
-            launch(sample: true)
-            XCTAssertTrue(app.staticTexts["all day"].exists || event("Study block").waitForExistence(timeout: 10))
+        for name in ["light", "dark"] {
+            launch(sample: true, dark: name == "dark")
+            XCTAssertTrue(event("Study block").waitForExistence(timeout: 10))
+            XCTAssertEqual(events("Study block").count, 1)
+            app.swipeDown()
+            sleep(1)
             shot("\(name)-1-day")
             app.buttons["Week"].tap()
             sleep(1)
+            XCTAssertEqual(events("Study block").count, 7)
+            XCTAssertTrue(event("Reading day").exists)
             shot("\(name)-2-week")
             app.tabBars.buttons["Timer"].tap()
             app.buttons["startButton"].tap()
@@ -98,6 +104,7 @@ final class AppUITests: XCTestCase {
         field.tap()
         field.typeText("work every day 9-5pm\n")
         XCTAssertTrue(app.staticTexts["Preview"].waitForExistence(timeout: 5))
+        sleep(1)
         shot("sentence-preview")
         app.buttons["Cancel"].tap()
         XCTAssertFalse(event("Work").waitForExistence(timeout: 2))
@@ -118,7 +125,7 @@ final class AppUITests: XCTestCase {
         allowNotificationsIfAsked()
         XCTAssertTrue(app.staticTexts["Break ready"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["timeLeft"].label, "05:00")
-        XCTAssertTrue(app.staticTexts["1 focus done today"].exists)
+        XCTAssertTrue(app.staticTexts["1 session today"].exists)
         XCTAssertEqual(app.buttons["startButton"].label, "Start")
     }
 

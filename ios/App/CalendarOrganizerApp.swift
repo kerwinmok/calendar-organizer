@@ -9,6 +9,9 @@ struct CalendarOrganizerApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                #if DEBUG
+                .preferredColorScheme(SampleData.colorScheme)
+                #endif
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { model.becameActive() } else { model.stopWatchingTimer() }
                 }
