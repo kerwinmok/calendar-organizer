@@ -6,8 +6,10 @@ struct SentencePreview: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let result: ParseResult
+    let reader: String?
     let onAdded: () -> Void
     @State private var calendarId = 1
+    @State private var color = EventColor.calendarDefault
 
     var body: some View {
         NavigationStack {
@@ -20,11 +22,14 @@ struct SentencePreview: View {
                         ForEach(result.rules, id: \.self) { rule in
                             row(rule.title, "Repeats: \(rule.daysText)", rule.timeText)
                         }
+                    } footer: {
+                        if let reader { Text("Read by \(reader). Check the times before adding.") }
                     }
                     Section {
                         Picker("Add to", selection: $calendarId) {
                             ForEach(model.data.calendars) { Text($0.name).tag($0.id) }
                         }
+                        ColorChooser(selection: $color, choices: EventColor.allCases, defaultColor: model.calendarColor(calendarId))
                     }
                 }
                 if !notes.isEmpty {
@@ -39,7 +44,7 @@ struct SentencePreview: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
-                        model.change { $0.add(result, calendarId: calendarId) }
+                        model.change { $0.add(result, calendarId: calendarId, color: color) }
                         onAdded()
                         dismiss()
                     }

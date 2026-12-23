@@ -4,6 +4,8 @@ import SwiftUI
 /// The editable form of a single or repeating event.
 struct EventDraft: Identifiable {
     let id = UUID()
+    /// Shows only the title, color and time until more is asked for.
+    var quick = false
     var title = ""
     var start: Date
     var end: Date
@@ -17,7 +19,8 @@ struct EventDraft: Identifiable {
     fileprivate(set) var event: CalendarEvent?
     fileprivate(set) var rule: RecurringRule?
 
-    init(newAt start: LocalStamp) {
+    init(newAt start: LocalStamp, quick: Bool = false) {
+        self.quick = quick
         self.start = start.date
         end = start.adding(seconds: 3600).date
         endDate = (start.day + 90).date
@@ -43,6 +46,13 @@ struct EventDraft: Identifiable {
         } else {
             self.event = event
         }
+    }
+
+    /// A new event with the same details, ready for a different time.
+    init(copying event: CalendarEvent, in data: CalendarData) {
+        self.init(event, in: data)
+        self.event = nil
+        rule = nil
     }
 
     var isNew: Bool { event == nil && rule == nil }
@@ -94,18 +104,23 @@ struct EventEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var draft: EventDraft
     @State private var confirmingDelete = false
+    @FocusState private var naming: Bool
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Title", text: $draft.title).accessibilityIdentifier("eventTitle")
+                    TextField("Title", text: $draft.title)
+                        .focused($naming)
+                        .accessibilityIdentifier("eventTitle")
+                    ColorChooser(selection: $draft.color, choices: EventColor.allCases,
+                                 defaultColor: model.calendarColor(draft.calendarId))
                 }
                 Section {
                     let parts: DatePickerComponents = draft.repeats ? .hourAndMinute : [.date, .hourAndMinute]
                     DatePicker("Starts", selection: $draft.start, displayedComponents: parts)
                     DatePicker("Ends", selection: $draft.end, displayedComponents: parts)
-                    Toggle("Repeats weekly", isOn: $draft.repeats.animation())
+                    if !draft.quick { Toggle("Repeats weekly", isOn: $draft.repeats.animation()) }
                     if draft.repeats {
                         DayPicker(days: $draft.days)
                         Toggle("Has a last day", isOn: $draft.hasEndDate.animation())
@@ -116,14 +131,17 @@ struct EventEditor: View {
                 } footer: {
                     if draft.rule != nil { Text("Changes apply to every repeat.") }
                 }
-                Section {
-                    Picker("Calendar", selection: $draft.calendarId) {
-                        ForEach(model.data.calendars) { Text($0.name).tag($0.id) }
+                if draft.quick {
+                    Button("More options") { withAnimation { draft.quick = false } }
+                } else {
+                    Section {
+                        Picker("Calendar", selection: $draft.calendarId) {
+                            ForEach(model.data.calendars) { Text($0.name).tag($0.id) }
+                        }
                     }
-                    ColorChooser(selection: $draft.color, choices: EventColor.allCases, defaultColor: calendarColor)
-                }
-                Section("Notes") {
-                    TextField("Notes", text: $draft.notes, axis: .vertical).lineLimit(3...8)
+                    Section("Notes") {
+                        TextField("Notes", text: $draft.notes, axis: .vertical).lineLimit(3...8)
+                    }
                 }
                 if !draft.isNew {
                     Button(draft.rule == nil ? "Delete event" : "Delete every repeat", role: .destructive) {
@@ -144,7 +162,8 @@ struct EventEditor: View {
                 // Moving the start keeps the event the same length.
                 draft.end = draft.end.addingTimeInterval(new.timeIntervalSince(old))
             }
-            .navigationTitle(draft.isNew ? "New event" : "Edit event")
+            .onAppear { naming = draft.isNew && draft.title.isEmpty }
+            .navigationTitle(draft.quick ? "Quick add" : draft.isNew ? "New event" : "Edit event")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -157,10 +176,6 @@ struct EventEditor: View {
                 }
             }
         }
-    }
-
-    private var calendarColor: Color {
-        (model.data.calendars.first { $0.id == draft.calendarId }?.color ?? .slate).color
     }
 }
 

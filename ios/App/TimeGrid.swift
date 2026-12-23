@@ -11,7 +11,10 @@ struct TimeGrid: View {
     let today: Day
     let transition: AnyTransition
     let onAdd: (LocalStamp) -> Void
+    let onHold: (LocalStamp) -> Void
     let onEdit: (CalendarEvent) -> Void
+    let onCopy: (CalendarEvent) -> Void
+    let onDelete: (CalendarEvent) -> Void
 
     var body: some View {
         let events = model.data.visibleEvents(from: days[0], to: days[days.count - 1])
@@ -55,6 +58,7 @@ struct TimeGrid: View {
                             EventCard(event: event, compact: true, showsTime: false)
                                 .frame(height: 22)
                                 .onTapGesture { onEdit(event) }
+                                .contextMenu { menu(event) }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -95,17 +99,16 @@ struct TimeGrid: View {
             ZStack(alignment: .topLeading) {
                 Color.clear
                     .contentShape(.rect)
-                    .onTapGesture { point in
-                        let halfHours = min(max(Int(point.y / Self.hourHeight * 2), 0), 47)
-                        onAdd(LocalStamp(day, ClockTime(seconds: halfHours * 1800)))
-                    }
+                    .onTapGesture { onAdd(stamp(day, $0)) }
+                    .gesture(HoldGesture { onHold(stamp(day, $0)) })
                 ForEach(DayLayout.place(events, on: day)) { item in
                     let width = space.size.width / CGFloat(item.lanes)
                     let height = max(CGFloat(item.end - item.start) / 3600 * Self.hourHeight, 18)
                     EventCard(event: item.event, compact: days.count > 1, showsTime: height > 38)
                         .frame(width: max(width - 2, 1), height: height - 1)
-                        .offset(x: width * CGFloat(item.lane) + 1, y: CGFloat(item.start) / 3600 * Self.hourHeight)
                         .onTapGesture { onEdit(item.event) }
+                        .contextMenu { menu(item.event) }
+                        .offset(x: width * CGFloat(item.lane) + 1, y: CGFloat(item.start) / 3600 * Self.hourHeight)
                 }
                 if day == today { nowLine }
             }
@@ -113,6 +116,27 @@ struct TimeGrid: View {
         .frame(maxWidth: .infinity)
         .frame(height: Self.hourHeight * 24)
         .overlay(alignment: .leading) { if days.count > 1 { Divider() } }
+    }
+
+    private func stamp(_ day: Day, _ point: CGPoint) -> LocalStamp {
+        let halfHours = min(max(Int(point.y / Self.hourHeight * 2), 0), 47)
+        return LocalStamp(day, ClockTime(seconds: halfHours * 1800))
+    }
+
+    @ViewBuilder
+    private func menu(_ event: CalendarEvent) -> some View {
+        Menu("Color", systemImage: "paintpalette") {
+            ForEach(EventColor.allCases, id: \.self) { choice in
+                Button { model.change { $0.setColor(choice, of: event) } } label: {
+                    Label { Text(choice.label) } icon: {
+                        Image(uiImage: choice.dot(or: model.data.calendars.first { $0.id == event.calendarId }?.color))
+                    }
+                }
+            }
+        }
+        Button("Edit", systemImage: "pencil") { onEdit(event) }
+        Button("Duplicate", systemImage: "plus.square.on.square") { onCopy(event) }
+        Button("Delete", systemImage: "trash", role: .destructive) { onDelete(event) }
     }
 
     private var nowLine: some View {
@@ -129,6 +153,19 @@ struct TimeGrid: View {
     }
 }
 
+/// A long press that reports where it happened and leaves scrolling alone.
+private struct HoldGesture: UIGestureRecognizerRepresentable {
+    let action: (CGPoint) -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer { UILongPressGestureRecognizer() }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        guard recognizer.state == .began else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        action(context.converter.localLocation)
+    }
+}
+
 private struct EventCard: View {
     @Environment(AppModel.self) private var model
     let event: CalendarEvent
@@ -136,7 +173,8 @@ private struct EventCard: View {
     let showsTime: Bool
 
     var body: some View {
-        let color = model.data.color(of: event).color
+        let name = model.data.color(of: event)
+        let color = name.color
         HStack(alignment: .top, spacing: 0) {
             color.frame(width: 3)
             VStack(alignment: .leading, spacing: 1) {
@@ -159,6 +197,7 @@ private struct EventCard: View {
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(event.title), \(event.timeText)")
+        .accessibilityValue(name.label)
         .accessibilityAddTraits(.isButton)
     }
 }

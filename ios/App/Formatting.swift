@@ -20,6 +20,13 @@ extension EventColor {
     var color: Color {
         Color(red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255)
     }
+
+    /// Menus draw icons in one color unless the image insists on its own.
+    func dot(or calendar: EventColor?) -> UIImage {
+        let shown = self == .calendarDefault ? calendar ?? .slate : self
+        return UIImage(systemName: self == .calendarDefault ? "calendar.circle.fill" : "circle.fill")!
+            .withTintColor(UIColor(shown.color), renderingMode: .alwaysOriginal)
+    }
 }
 
 extension CalendarEvent {

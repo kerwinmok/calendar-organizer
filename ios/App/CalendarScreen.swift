@@ -11,7 +11,9 @@ struct CalendarScreen: View {
     @State private var today = Day.today
     @State private var movingForward = true
     @State private var editing: EventDraft?
+    @State private var deleting: EventDraft?
     @State private var sentence = ""
+    @State private var reading: Task<Void, Never>?
     @State private var parsed: ParsedSentence?
     @FocusState private var typing: Bool
 
@@ -30,16 +32,30 @@ struct CalendarScreen: View {
             TimeGrid(days: days, today: today, transition: transition) { stamp in
                 typing = false
                 editing = EventDraft(newAt: stamp)
+            } onHold: { stamp in
+                typing = false
+                editing = EventDraft(newAt: stamp, quick: true)
             } onEdit: { event in
                 typing = false
                 editing = EventDraft(event, in: model.data)
+            } onCopy: { event in
+                editing = EventDraft(copying: event, in: model.data)
+            } onDelete: { event in
+                deleting = EventDraft(event, in: model.data)
             }
             .simultaneousGesture(swipe(weeks: mode == .week))
         }
         .safeAreaInset(edge: .bottom) { addBar }
         .sheet(item: $editing) { EventEditor(draft: $0) }
         .sheet(item: $parsed) { item in
-            SentencePreview(result: item.result) { sentence = "" }
+            SentencePreview(result: item.result, reader: item.reader) { sentence = "" }
+        }
+        .confirmationDialog("Delete “\(deleting?.title ?? "")”?",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { draft in
+            Button(draft.repeats ? "Delete every repeat" : "Delete", role: .destructive) {
+                model.change { draft.delete(from: &$0) }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
             let followed = selected == today
@@ -84,7 +100,10 @@ struct CalendarScreen: View {
                 .autocorrectionDisabled()
                 .onSubmit(readSentence)
                 .accessibilityIdentifier("sentenceField")
-            if !sentence.isEmpty {
+            if reading != nil {
+                ProgressView()
+                Button("Stop", systemImage: "xmark.circle.fill", action: stopReading).labelStyle(.iconOnly)
+            } else if !sentence.isEmpty {
                 Button("Preview", systemImage: "arrow.up.circle.fill", action: readSentence)
                     .labelStyle(.iconOnly)
                     .font(.title2)
@@ -108,10 +127,33 @@ struct CalendarScreen: View {
     }
 
     private func readSentence() {
-        guard !sentence.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard reading == nil, !sentence.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         typing = false
         // Matches the desktop app: a sentence with no date means today.
-        parsed = ParsedSentence(result: RuleParser().parse(sentence, reference: today))
+        let (typed, day) = (sentence, today)
+        guard let ai = AiAssistant.current else {
+            parsed = ParsedSentence(result: RuleParser().parse(typed, reference: day), reader: nil)
+            return
+        }
+        reading = Task {
+            var item: ParsedSentence
+            do {
+                let result = try await ai.read(typed, reference: day)
+                item = ParsedSentence(result: result, reader: ai.provider.label)
+                if result.isEmpty { throw AiError("\(ai.provider.label) found nothing to add.") }
+            } catch {
+                item = ParsedSentence(result: RuleParser().parse(typed, reference: day), reader: nil)
+                item.result.warnings.insert("\(error.localizedDescription) The phone's own rules were used instead.", at: 0)
+            }
+            guard !Task.isCancelled else { return }
+            reading = nil
+            parsed = item
+        }
+    }
+
+    private func stopReading() {
+        reading?.cancel()
+        reading = nil
     }
 
     private func show(_ day: Day, mode newMode: Mode) {
@@ -133,7 +175,8 @@ struct CalendarScreen: View {
 
 struct ParsedSentence: Identifiable {
     let id = UUID()
-    let result: ParseResult
+    var result: ParseResult
+    let reader: String?
 }
 
 /// The seven days above the grid. In week view they line up with the columns.
