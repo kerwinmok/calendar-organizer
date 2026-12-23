@@ -87,7 +87,8 @@ jobs:
 
   publish:
     needs: build
-    if: always()
+    # Skipped if no Mac was free, so the last download stays up.
+    if: always() && needs.build.outputs.logic != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -109,5 +110,9 @@ jobs:
             echo "- screen tests: ${{ needs.build.outputs.screens }}"
             echo "- app build: ${{ needs.build.outputs.app }}"
           } > notes.md
+          if [ "${{ needs.build.outputs.app }}" != success ] && gh release view ios-preview > /dev/null 2>&1; then
+            gh release upload ios-preview out/*.txt --clobber
+            exit 0
+          fi
           gh release delete ios-preview --cleanup-tag --yes || true
           gh release create ios-preview --prerelease --target "$GITHUB_SHA" --title "iPhone preview" --notes-file notes.md out/*
