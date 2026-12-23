@@ -2,17 +2,22 @@ import CalendarCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Show, hide and edit calendars, and move events in and out as .ics files.
-struct CalendarsScreen: View {
+struct SettingsScreen: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("theme") private var theme = Theme.auto
+    @AppStorage(AiAssistant.providerSetting) private var ai = ""
     @State private var editing: CalendarLayer?
-    @State private var importing = false
-    @State private var importTarget = 1
-    @State private var export: IcsFile?
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Appearance") {
+                    Picker("Appearance", selection: $theme) {
+                        ForEach(Theme.allCases, id: \.self) { Text($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
                 Section {
                     ForEach(model.data.calendars) { calendar in
                         HStack(spacing: 12) {
@@ -43,28 +48,55 @@ struct CalendarsScreen: View {
                     Button("Add calendar", systemImage: "plus") {
                         editing = CalendarLayer(id: 0, name: "", color: .green)
                     }
+                } header: {
+                    Text("Calendars")
                 } footer: {
                     Text("Tap a calendar to show or hide its events.")
                 }
                 Section {
-                    Picker("Import into", selection: $importTarget) {
-                        ForEach(model.data.calendars) { Text($0.name).tag($0.id) }
+                    NavigationLink { AiSettingsScreen() } label: {
+                        LabeledContent {
+                            Text(AiProvider(rawValue: ai)?.label ?? "Off")
+                        } label: {
+                            Label("AI assistant", systemImage: "sparkles")
+                        }
                     }
-                    Button("Import .ics file", systemImage: "square.and.arrow.down") { importing = true }
-                    Button("Export everything", systemImage: "square.and.arrow.up") {
-                        export = IcsFile(text: IcsExporter().export(events: model.data.events, rules: model.data.rules, today: .today))
+                    NavigationLink { FilesScreen() } label: {
+                        Label("Import and export", systemImage: "square.and.arrow.up.on.square")
                     }
-                    .disabled(model.data.events.isEmpty && model.data.rules.isEmpty)
-                } header: {
-                    Text("Files")
-                } footer: {
-                    Text("Your calendar is stored only on this phone. Export a copy before deleting the app. "
-                         + "Exports keep titles, times, repeats and notes, but not colors or calendars.")
                 }
             }
-            .navigationTitle("Calendars")
+            .navigationTitle("Settings")
         }
         .sheet(item: $editing) { CalendarEditor(calendar: $0) }
+    }
+}
+
+/// Moves events in and out as .ics files.
+private struct FilesScreen: View {
+    @Environment(AppModel.self) private var model
+    @State private var importing = false
+    @State private var importTarget = 1
+    @State private var export: IcsFile?
+
+    var body: some View {
+        List {
+            Section {
+                Picker("Import into", selection: $importTarget) {
+                    ForEach(model.data.calendars) { Text($0.name).tag($0.id) }
+                }
+                Button("Import .ics file", systemImage: "square.and.arrow.down") { importing = true }
+                Button("Export everything", systemImage: "square.and.arrow.up") {
+                    export = IcsFile(text: IcsExporter().export(events: model.data.events, rules: model.data.rules, today: .today))
+                }
+                .disabled(model.data.events.isEmpty && model.data.rules.isEmpty)
+            } footer: {
+                Text("Your calendar is stored only on this phone. Export a copy before deleting the app. "
+                     + "Exports keep titles, times, repeats and notes, but not colors or calendars.")
+            }
+        }
+        .navigationTitle("Import and export")
+        .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $importing, allowedContentTypes: [IcsFile.type]) { importFile($0) }
         .fileExporter(isPresented: Binding(get: { export != nil }, set: { if !$0 { export = nil } }),
                       document: export, contentType: IcsFile.type, defaultFilename: "calendar") { result in

@@ -1,6 +1,7 @@
 import CalendarCore
 import Foundation
 import Observation
+import SwiftUI
 
 /// Holds the saved data and writes it only when something changes.
 @MainActor @Observable
@@ -46,6 +47,10 @@ final class AppModel {
         } catch {
             message = "Your last change could not be saved: \(error.localizedDescription)"
         }
+    }
+
+    func calendarColor(_ id: Int) -> Color {
+        (data.calendars.first { $0.id == id }?.color ?? .slate).color
     }
 
     // MARK: Timer
